@@ -2,7 +2,7 @@
 
 The libc-free Wolframite runtime, developed at
 [Iron-Based/wfr_std](https://github.com/Iron-Based/wfr_std) and consumed by the
-[Wolframite](https://github.com/fkm-X3/Wolframite) toolchain as a git submodule at
+[Wolframite](https://github.com/Iron-Based/Wolframite) toolchain as a git submodule at
 `libs/std`. This is what a compiled program links against: every entry point in
 `src/std.zig` is `export`ed with the platform's native C ABI, which is the shape the
 compiler's extern-call lowering expects. Prelude functions such as `print` lower to
