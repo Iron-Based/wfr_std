@@ -394,8 +394,36 @@ export fn wfr_std_alloc(size: usize) usize {
     return allocation;
 }
 
-/// Release an address returned by `wfr_std_alloc`. `free(0)` is a no-op.
-/// Region-owned addresses remain live until their region reset, so an
+/// Allocate outside `levels` innermost active regions. The compiler uses this
+/// for an escaping closure's records: captured values are copied directly into
+/// storage owned by the enclosing region, or by the non-region allocator when
+/// no enclosing arena exists. Skipping more regions than are active indicates
+/// mismatched compiler bookkeeping and is fatal.
+export fn wfr_std_region_alloc_outer(size: usize, levels: usize) usize {
+    if (size == 0) return 0;
+    var target = active_region;
+    var remaining = levels;
+    while (remaining != 0) : (remaining -= 1) {
+        const current = target orelse terminateWithPanic("invalid outer-region allocation");
+        target = current.parent;
+    }
+
+    if (target) |region| {
+        const allocation = allocateFromRegion(region, size);
+        if (allocation != 0) {
+            region.allocations += 1;
+            live_allocation_count += 1;
+        }
+        return allocation;
+    }
+
+    const allocation = allocateRaw(size);
+    if (allocation != 0) live_allocation_count += 1;
+    return allocation;
+}
+
+/// Release an address returned by `wfr_std_alloc` or an outer-region allocation.
+/// `free(0)` is a no-op. Region-owned addresses remain live until their region reset, so an
 /// individual free of one is deliberately a no-op.
 ///
 /// As with C `free`, any other address must have come from `wfr_std_alloc` and
@@ -551,6 +579,29 @@ test "regions reclaim nested allocations and restore the live counter" {
     try testing.expectEqual(baseline + 2, after_inner);
     // Individual frees do not invalidate arena-owned storage early.
     try testing.expectEqual(baseline + 3, before_outer_reset);
+    try testing.expectEqual(baseline, wfr_std_allocation_count());
+}
+
+test "outer-region allocations survive the inner reset and join their destination arena" {
+    const baseline = wfr_std_allocation_count();
+    const outer = wfr_std_region_new();
+    const inner = wfr_std_region_new();
+    const local = wfr_std_alloc(24);
+    const escaped = wfr_std_region_alloc_outer(32, 1);
+    const during_inner = wfr_std_allocation_count();
+
+    wfr_std_region_reset(inner);
+    const after_inner = wfr_std_allocation_count();
+    // The destination is still region-owned, so an individual free is a no-op.
+    wfr_std_free(escaped);
+    const before_outer_reset = wfr_std_allocation_count();
+    wfr_std_region_reset(outer);
+
+    try testing.expect(local != 0);
+    try testing.expect(escaped != 0);
+    try testing.expectEqual(baseline + 2, during_inner);
+    try testing.expectEqual(baseline + 1, after_inner);
+    try testing.expectEqual(baseline + 1, before_outer_reset);
     try testing.expectEqual(baseline, wfr_std_allocation_count());
 }
 

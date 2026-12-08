@@ -53,7 +53,8 @@ Conventions:
 | `wfr_std_free` | `void (usize)` | Release an ordinary allocation; `free(0)` and region-owned addresses are no-ops. |
 | `wfr_std_region_new` | `usize ()` | Create and activate a nested arena; return its opaque handle. |
 | `wfr_std_region_reset` | `void (usize)` | Release the innermost arena and restore its parent. |
-| `wfr_std_allocation_count` | `usize ()` | Number of live nonzero `wfr_std_alloc` results, excluding arena metadata. |
+| `wfr_std_region_alloc_outer` | `usize (usize, usize)` | Allocate after skipping a number of innermost arenas; used for escaping closure records. |
+| `wfr_std_allocation_count` | `usize ()` | Number of live nonzero ordinary and outer-region allocations, excluding arena metadata. |
 | `wfr_std_write` | `i64 (i64, [*]const u8, usize)` | Write the full buffer; bytes written or `-1`. |
 | `wfr_std_read` | `i64 (i64, [*]u8, usize)` | Read into a buffer; bytes read, `0` at EOF, or `-1`. |
 | `wfr_std_flush` | `void ()` | No-op — the runtime never buffers across calls. |
