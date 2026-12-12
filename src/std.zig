@@ -723,6 +723,7 @@ test "write and read reject descriptors outside the native range" {
 }
 
 test "file entry points round trip through String headers" {
+    os.ensureFileTestDir();
     const path = abi.stringFrom("zig-out/.wfr-std-file-test.tmp");
     const data = abi.stringFrom("wolframite fs");
     defer _ = wfr_std_file_delete(&path);
@@ -749,6 +750,7 @@ test "file entry points round trip through String headers" {
 }
 
 test "file read clamps a malformed destination length to zero capacity" {
+    os.ensureFileTestDir();
     const path = abi.stringFrom("zig-out/.wfr-std-file-test.tmp");
     _ = wfr_std_file_write(&path, &abi.stringFrom("abc"));
     defer _ = wfr_std_file_delete(&path);

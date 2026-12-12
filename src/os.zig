@@ -515,7 +515,16 @@ test "stdout, stderr, and stdin are distinct handles" {
 
 const file_test_path = "zig-out/.wfr-os-file-test.tmp";
 
+/// The test binaries run with the repository root as working directory, but
+/// `zig build test` has no install step, so `zig-out/` does not exist on a
+/// fresh checkout (e.g. CI). Create it on demand instead of assuming a prior
+/// `zig build` left it behind.
+pub fn ensureFileTestDir() void {
+    std.Io.Dir.cwd().createDirPath(testing.io, "zig-out") catch {};
+}
+
 test "file write/read/exists/delete round trip with typed codes" {
+    ensureFileTestDir();
     const payload = "wolframite file io\n";
     defer _ = fileDelete(file_test_path);
 
@@ -545,6 +554,7 @@ test "file write/read/exists/delete round trip with typed codes" {
 }
 
 test "file write-delete-write-read sequence" {
+    ensureFileTestDir();
     const path = "zig-out/.wfr-os-seq-test.tmp";
     try testing.expectEqual(@as(i64, 5), fileWrite(path, "hello"));
     try testing.expectEqual(@as(i64, 1), fileDelete(path));
@@ -556,6 +566,7 @@ test "file write-delete-write-read sequence" {
 }
 
 test "file write creates an empty file for zero-length input" {
+    ensureFileTestDir();
     const path = "zig-out/.wfr-os-empty-test.tmp";
     defer _ = fileDelete(path);
     try testing.expectEqual(@as(i64, 0), fileWrite(path, ""));
@@ -565,6 +576,7 @@ test "file write creates an empty file for zero-length input" {
 }
 
 test "file operations report err_permission" {
+    ensureFileTestDir();
     if (builtin.os.tag == .linux) {
         // A mode-000 file is unreadable for its owner; root bypasses the
         // permission check, so skip there.
