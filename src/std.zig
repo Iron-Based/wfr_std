@@ -106,6 +106,39 @@ export fn wfr_std_read(fd: i64, ptr: [*]u8, len: usize) i64 {
     return @intCast(got);
 }
 
+/// Read the whole file at `path` into `dst` (capacity `dst.len`).
+///
+/// Returns the byte count, or a negative `os` error code: `err_not_found` /
+/// `err_permission` / `err_generic`, and `err_buffer_too_small` when the file
+/// is larger than `dst.len` (in which case nothing is read, so the caller can
+/// grow its buffer and retry).
+export fn wfr_std_file_read(path: *const String, dst: *String) i64 {
+    const p = bytesOf(path);
+    const buf: []u8 = if (dst.len > 0)
+        @constCast(dst.data)[0..@intCast(dst.len)]
+    else
+        dst.data[0..0];
+    return os.fileRead(p, buf);
+}
+
+/// Create or truncate the file at `path` and write all of `data` to it.
+/// Returns the byte count written, or a negative `os` error code.
+export fn wfr_std_file_write(path: *const String, data: *const String) i64 {
+    return os.fileWrite(bytesOf(path), bytesOf(data));
+}
+
+/// Return `1` when `path` exists, `0` otherwise (including on error).
+export fn wfr_std_file_exists(path: *const String) i32 {
+    return if (os.fileExists(bytesOf(path))) 1 else 0;
+}
+
+/// Delete the file at `path`. Returns `1` on success, or a negative `os`
+/// error code (`err_not_found` for a missing path, `err_permission` when the
+/// directory denies the removal).
+export fn wfr_std_file_delete(path: *const String) i64 {
+    return os.fileDelete(bytesOf(path));
+}
+
 /// Flush is a no-op: this runtime never buffers across entry points.
 export fn wfr_std_flush() void {}
 
@@ -687,6 +720,43 @@ test "write and read reject descriptors outside the native range" {
     var scratch: [1]u8 = undefined;
     try testing.expectEqual(@as(i64, -1), wfr_std_write(std.math.maxInt(i64), &scratch, 1));
     try testing.expectEqual(@as(i64, -1), wfr_std_read(std.math.maxInt(i64), &scratch, 1));
+}
+
+test "file entry points round trip through String headers" {
+    const path = abi.stringFrom("zig-out/.wfr-std-file-test.tmp");
+    const data = abi.stringFrom("wolframite fs");
+    defer _ = wfr_std_file_delete(&path);
+
+    try testing.expectEqual(@as(i64, 13), wfr_std_file_write(&path, &data));
+    try testing.expectEqual(@as(i32, 1), wfr_std_file_exists(&path));
+
+    var buf: [64]u8 = undefined;
+    var dst = String{ .data = &buf, .len = 64 };
+    try testing.expectEqual(@as(i64, 13), wfr_std_file_read(&path, &dst));
+    try testing.expectEqualStrings("wolframite fs", buf[0..13]);
+
+    // A destination smaller than the file reports err_buffer_too_small.
+    var small = String{ .data = &buf, .len = 4 };
+    try testing.expectEqual(os.err_buffer_too_small, wfr_std_file_read(&path, &small));
+
+    const missing = abi.stringFrom("zig-out/.wfr-std-no-such-file.tmp");
+    try testing.expectEqual(os.err_not_found, wfr_std_file_read(&missing, &dst));
+    try testing.expectEqual(@as(i32, 0), wfr_std_file_exists(&missing));
+    try testing.expectEqual(os.err_not_found, wfr_std_file_delete(&missing));
+
+    try testing.expectEqual(@as(i64, 1), wfr_std_file_delete(&path));
+    try testing.expectEqual(@as(i32, 0), wfr_std_file_exists(&path));
+}
+
+test "file read clamps a malformed destination length to zero capacity" {
+    const path = abi.stringFrom("zig-out/.wfr-std-file-test.tmp");
+    _ = wfr_std_file_write(&path, &abi.stringFrom("abc"));
+    defer _ = wfr_std_file_delete(&path);
+    var buf: [4]u8 = undefined;
+    // A negative len is malformed from miscompiled code; it is clamped to an
+    // empty buffer, which is too small for the 3-byte file.
+    var dst = String{ .data = &buf, .len = -5 };
+    try testing.expectEqual(os.err_buffer_too_small, wfr_std_file_read(&path, &dst));
 }
 
 test "memcpy copies and reports the count" {
