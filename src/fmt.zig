@@ -58,16 +58,17 @@ pub fn hexU64(buf: []u8, value: u64) []const u8 {
 /// Write `value` as decimal into `buf`, returning the text produced.
 ///
 /// Floats go through the compiler's own formatter, so the shape of the output
-/// is Zig's `{d}`: `1` for `1.0`, `1.5e1` for `15`. Non-finite input renders as
+/// is Zig's `{d}`: `1` for `1.0`, `15` for `15.0`. Non-finite input renders as
 /// `nan`, `inf`, and `-inf` rather than trapping.
 pub fn decimalF64(buf: []u8, value: f64) []const u8 {
     if (std.math.isNan(value)) return copyOut(buf, "nan");
     if (std.math.isPositiveInf(value)) return copyOut(buf, "inf");
     if (std.math.isNegativeInf(value)) return copyOut(buf, "-inf");
 
-    var writer: std.Io.Writer = .fixed(buf);
-    writer.print("{d}", .{value}) catch return buf[0..0];
-    return buf[0..writer.end];
+    return std.fmt.float.render(buf, value, .{
+        .mode = .decimal,
+        .precision = null,
+    }) catch return buf[0..0];
 }
 
 /// Write the leading decimal digits through a moving pointer, then reverse

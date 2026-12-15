@@ -189,6 +189,14 @@ export fn wfr_std_utoa(value: u64) *String {
     return copyDecimalString(fmt.decimalU64(&buf, value));
 }
 
+/// Allocate a runtime-owned String containing the f64 bit pattern's canonical decimal.
+export fn wfr_std_f64toa(bits: u64) *String {
+    var buf: [64]u8 = undefined;
+    const value: f64 = @bitCast(bits);
+    const digits = fmt.decimalF64(&buf, value);
+    return copyDecimalString(digits);
+}
+
 fn copyDecimalString(bytes: []const u8) *String {
     const allocation = wfr_std_alloc(@sizeOf(String) + bytes.len);
     if (allocation == 0) terminateWithPanic("integer conversion allocation failed");
@@ -585,6 +593,20 @@ test "integer conversion returns runtime-owned decimal strings" {
     const unsigned = wfr_std_utoa(std.math.maxInt(u64));
     defer wfr_std_free(@intFromPtr(unsigned));
     try testing.expectEqualStrings("18446744073709551615", bytesOf(unsigned));
+}
+
+test "float conversion returns runtime-owned canonical decimal strings" {
+    const whole = wfr_std_f64toa(@bitCast(@as(f64, 1.0)));
+    defer wfr_std_free(@intFromPtr(whole));
+    try testing.expectEqualStrings("1", bytesOf(whole));
+
+    const fraction = wfr_std_f64toa(@bitCast(@as(f64, 3.75)));
+    defer wfr_std_free(@intFromPtr(fraction));
+    try testing.expectEqualStrings("3.75", bytesOf(fraction));
+
+    const scientific = wfr_std_f64toa(@bitCast(@as(f64, 15.0)));
+    defer wfr_std_free(@intFromPtr(scientific));
+    try testing.expectEqualStrings("15", bytesOf(scientific));
 }
 
 test "regions reclaim nested allocations and restore the live counter" {
