@@ -1,0 +1,347 @@
+// The Windows member of the runtime's OS seam: the `wfr_std_sys_*` surface
+// implemented over kernel32, one extern call per transfer. No libc is
+// involved. The portable runtime (os.wfr) reaches these definitions as
+// externs resolved from this object inside the runtime archive; each one is
+// built as a runtime-contract export with the native C ABI.
+//
+// Fallible filesystem operations return the uniform error codes of
+// docs/runtime.md: -1 generic, -2 not found, -3 permission, -4 buffer too
+// small.
+
+// Win32 standard handles and constants.
+fn std_input_handle() -> u32 { return 4294967286 }
+fn std_output_handle() -> u32 { return 4294967285 }
+fn std_error_handle() -> u32 { return 4294967284 }
+
+fn generic_read() -> u32 { return 2147483648 }
+fn generic_write() -> u32 { return 1073741824 }
+fn open_existing() -> u32 { return 3 }
+fn create_always() -> u32 { return 2 }
+fn file_attribute_normal() -> u32 { return 128 }
+fn invalid_file_attributes() -> u32 { return 4294967295 }
+fn file_share_all() -> u32 { return 7 }
+
+fn error_file_not_found() -> u32 { return 2 }
+fn error_path_not_found() -> u32 { return 3 }
+fn error_access_denied() -> u32 { return 5 }
+fn handle_eof() -> u32 { return 38 }
+fn broken_pipe() -> u32 { return 109 }
+fn no_data() -> u32 { return 232 }
+
+// A handle the OS is guaranteed to reject, for the error paths.
+fn invalid_handle() -> usize { return (0 - 1) as usize }
+
+// One Win32 transfer is capped at a 32-bit length; cap every platform so the
+// short-write loop behaves identically everywhere.
+fn chunk_max() -> usize { return 1048576 }
+
+fn read_error_value() -> usize { return (0 - 1) as usize }
+
+// Longest UTF-16 path (code units, excluding the NUL) the wide APIs accept
+// here; the cap only has to fit the caller-owned buffer.
+fn max_path_utf16() -> usize { return 1024 }
+
+fn wide_unit_count() -> usize { return 1025 }
+
+extern fn GetStdHandle(which: u32) -> usize
+extern fn WriteFile(h: usize, buf: &u8, n: u32, written: &mut u32, overlapped: usize) -> i32
+extern fn ReadFile(h: usize, buf: &mut u8, n: u32, read: &mut u32, overlapped: usize) -> i32
+extern fn GetLastError() -> u32
+extern fn ExitProcess(code: u32)
+extern fn CreateFileW(name: &u16, access: u32, share: u32, security: usize, creation: u32, flags: u32, template: usize) -> usize
+extern fn CloseHandle(handle: usize) -> i32
+extern fn GetFileAttributesW(name: &u16) -> u32
+extern fn DeleteFileW(name: &u16) -> i32
+extern fn GetProcessHeap() -> usize
+extern fn HeapAlloc(heap: usize, flags: u32, size: usize) -> usize
+extern fn HeapFree(heap: usize, flags: u32, address: usize) -> i32
+
+// Map a Win32 error to one of the shared filesystem error codes.
+fn err_code(e: u32) -> i64 {
+    if e == error_file_not_found() { return -2 }
+    if e == error_path_not_found() { return -2 }
+    if e == error_access_denied() { return -3 }
+    return -1
+}
+
+// Map the portable standard descriptors to Win32 handles. Other values keep
+// their native representation and fail in the OS operation if invalid.
+fn handle_from(fd: i64) -> usize {
+    if fd == 0 { return std_or_invalid(std_input_handle()) }
+    if fd == 1 { return std_or_invalid(std_output_handle()) }
+    if fd == 2 { return std_or_invalid(std_error_handle()) }
+    return unsafe { fd as usize }
+}
+
+fn std_or_invalid(which: u32) -> usize {
+    let handle = GetStdHandle(which)
+    if handle == 0 { return invalid_handle() }
+    return handle
+}
+
+// ---------------------------------------------------------------------------
+// The wfr_std_sys_* surface
+// ---------------------------------------------------------------------------
+
+// Write every byte, looping over short writes. Returns the accepted count,
+// which is short only when the handle failed or the process is being torn
+// down. An interrupted write is retried rather than reported as truncated.
+fn wfr_std_sys_write_all(fd: i64, buf: &u8, len: usize) -> usize {
+    return write_all_raw(handle_from(fd), unsafe { (buf) as usize }, len)
+}
+
+// Write every byte of the raw range to the handle.
+fn write_all_raw(handle: usize, buf: usize, len: usize) -> usize {
+    mut done: usize = 0
+    while done < len {
+        let n = if chunk_max() < len - done { chunk_max() } else { len - done }
+        mut written: u32 = 0
+        let ok = WriteFile(handle, unsafe { (buf + done) as &u8 }, n as u32, &mut written, 0)
+        if ok == 0 || written == 0 { return done }
+        done += written as usize
+    }
+    return done
+}
+
+// Read up to `len` bytes. Returns 0 at end of input, read_error if the OS
+// reported an error, and otherwise the number of bytes placed in the buffer.
+fn wfr_std_sys_read_some(fd: i64, buf: &mut u8, len: usize) -> usize {
+    return read_some_raw(handle_from(fd), unsafe { (buf) as usize }, len)
+}
+
+fn read_some_raw(handle: usize, buf: usize, len: usize) -> usize {
+    mut done: usize = 0
+    while done < len {
+        let n = if chunk_max() < len - done { chunk_max() } else { len - done }
+        mut got: u32 = 0
+        let ok = ReadFile(handle, unsafe { (buf + done) as &mut u8 }, n as u32, &mut got, 0)
+        if ok == 0 {
+            let e = GetLastError()
+            if e == handle_eof() || e == broken_pipe() || e == no_data() { return done }
+            return read_error_value()
+        }
+        if got == 0 { return done }
+        done += got as usize
+    }
+    return done
+}
+
+// Read the file at `path` into `dst` (capacity `dst_cap`).
+//
+// A file larger than the buffer is not read at all and reports -4, so the
+// caller can grow its buffer and retry. The handle closes before return.
+fn wfr_std_sys_file_read(path: &u8, path_len: usize, dst: &mut u8, dst_cap: usize) -> i64 {
+    if path_len > 4096 { return -1 }
+    let name = wide_buffer(unsafe { (path) as usize }, path_len)
+    if name == 0 { return -1 }
+    let raw = CreateFileW(unsafe { name as &u16 }, generic_read(), file_share_all(), 0, open_existing(), file_attribute_normal(), 0)
+    if raw == 0 || raw == invalid_handle() {
+        release_wide(name)
+        return err_code(GetLastError())
+    }
+    let got = read_some_raw(raw, unsafe { (dst) as usize }, dst_cap)
+    if got == read_error_value() {
+        let _ = CloseHandle(raw)
+        release_wide(name)
+        return -1
+    }
+    if got == dst_cap {
+        // The buffer filled exactly: probe one more byte to tell "file size
+        // == capacity" apart from "file is larger".
+        mut probe: u8 = 0
+        let extra = read_some_raw(raw, unsafe { (&probe) as usize }, 1)
+        if extra == read_error_value() {
+            let _ = CloseHandle(raw)
+            release_wide(name)
+            return -1
+        }
+        if extra != 0 {
+            let _ = CloseHandle(raw)
+            release_wide(name)
+            return -4
+        }
+    }
+    let _ = CloseHandle(raw)
+    release_wide(name)
+    return got as i64
+}
+
+// Create or truncate the file at `path` and write every byte of `data`.
+// A zero-length write still creates (or truncates) the file.
+fn wfr_std_sys_file_write(path: &u8, path_len: usize, data: &u8, data_len: usize) -> i64 {
+    if path_len > 4096 { return -1 }
+    let name = wide_buffer(unsafe { (path) as usize }, path_len)
+    if name == 0 { return -1 }
+    let raw = CreateFileW(unsafe { name as &u16 }, generic_write(), file_share_all(), 0, create_always(), file_attribute_normal(), 0)
+    if raw == 0 || raw == invalid_handle() {
+        release_wide(name)
+        return err_code(GetLastError())
+    }
+    let done = write_all_raw(raw, unsafe { (data) as usize }, data_len)
+    let _ = CloseHandle(raw)
+    release_wide(name)
+    if done != data_len { return -1 }
+    return data_len as i64
+}
+
+// Report whether `path` exists (and can be queried). Any failure reports 0.
+fn wfr_std_sys_file_exists(path: &u8, path_len: usize) -> i32 {
+    if path_len > 4096 { return 0 }
+    let name = wide_buffer(unsafe { (path) as usize }, path_len)
+    if name == 0 { return 0 }
+    let exists = GetFileAttributesW(unsafe { name as &u16 }) != invalid_file_attributes()
+    release_wide(name)
+    if exists { return 1 }
+    return 0
+}
+
+// Delete the file at `path`. Returns 1 on success or a negative code.
+fn wfr_std_sys_file_delete(path: &u8, path_len: usize) -> i64 {
+    if path_len > 4096 { return -1 }
+    let name = wide_buffer(unsafe { (path) as usize }, path_len)
+    if name == 0 { return -1 }
+    let deleted = DeleteFileW(unsafe { name as &u16 }) != 0
+    release_wide(name)
+    if deleted { return 1 }
+    return err_code(GetLastError())
+}
+
+// Allocate from the process heap. The heap returns 16-aligned storage.
+fn wfr_std_sys_alloc(size: usize) -> usize {
+    if size == 0 { return 0 }
+    let heap = GetProcessHeap()
+    if heap == 0 { return 0 }
+    return HeapAlloc(heap, 0, size)
+}
+
+fn wfr_std_sys_free(address: usize) {
+    let heap = GetProcessHeap()
+    if heap == 0 { return }
+    let _ = HeapFree(heap, 0, address)
+}
+
+// Terminate the process immediately; a runtime that is exiting does not get
+// to clean up. The status arrives as a full word; the OS takes the low 32.
+fn wfr_std_sys_exit(code: usize) {
+    ExitProcess(code as u32)
+}
+
+// Seven-argument shape probe: sums its arguments (a test hook for the
+// register-and-stack argument marshaling).
+fn wfr_std_sys_test7(a: usize, b: usize, c: usize, d: usize, e: usize, f: usize, g: usize) -> usize {
+    return a + b + c + d + e + f + g
+}
+
+// ---------------------------------------------------------------------------
+// UTF-8 to UTF-16 path conversion
+// ---------------------------------------------------------------------------
+
+// A caller-owned UTF-16 path buffer over OS storage; it outlives every wide
+// API call in this file, so no pointer into a local frame ever escapes.
+// Internal helpers, not the exports: a bare-ABI export called through the
+// internal ABI would read the null environment as its first parameter.
+fn wide_buffer(path: usize, len: usize) -> usize {
+    // Nested calls as call arguments mis-lower; hoist every helper result.
+    let count = wide_unit_count()
+    let bytes = count * 2
+    let base = alloc_raw(bytes)
+    if base == 0 { return 0 }
+    zero_units(base, count)
+    let decoded = wide_path(path, len, base)
+    if decoded == 0 {
+        free_raw(base)
+        return 0
+    }
+    return base
+}
+
+fn release_wide(base: usize) {
+    free_raw(base)
+}
+
+fn alloc_raw(size: usize) -> usize {
+    if size == 0 { return 0 }
+    let heap = GetProcessHeap()
+    if heap == 0 { return 0 }
+    return HeapAlloc(heap, 0, size)
+}
+
+fn free_raw(address: usize) {
+    let heap = GetProcessHeap()
+    if heap == 0 { return }
+    let _ = HeapFree(heap, 0, address)
+}
+
+// Decode the UTF-8 `path` into the NUL-terminated UTF-16 buffer at `base`,
+// returning `base`, or 0 when the path is too long or not valid UTF-8
+// (reported to the caller as a generic error).
+fn wide_path(path: usize, len: usize, base: usize) -> usize {
+    if len > 4096 { return 0 }
+    zero_units(base, wide_unit_count())
+    mut n: usize = 0
+    mut i: usize = 0
+    while i < len {
+        let b0 = byte_at(path, i)
+        mut cp: u32 = 0
+        mut advance: usize = 0
+        if b0 < 128 {
+            cp = b0 as u32
+            advance = 1
+        } else if b0 >= 192 && b0 < 224 {
+            // 2-byte sequence: 110xxxxx
+            cp = (b0 - 192) as u32
+            advance = 2
+        } else if b0 >= 224 && b0 < 240 {
+            // 3-byte sequence: 1110xxxx
+            cp = (b0 - 224) as u32
+            advance = 3
+        } else if b0 >= 240 && b0 < 248 {
+            // 4-byte sequence: 11110xxx
+            cp = (b0 - 240) as u32
+            advance = 4
+        } else {
+            return 0
+        }
+        if i + advance > len { return 0 }
+        mut k: usize = 1
+        while k < advance {
+            let c = byte_at(path, i + k)
+            if c < 128 || c >= 192 { return 0 }
+            cp = cp * 64 + (c - 128) as u32
+            k += 1 as usize
+        }
+        i += advance
+        if cp > 1114111 { return 0 }
+        if cp >= 55296 && cp <= 57343 { return 0 }
+        let units: usize = if cp >= 65536 { 2 as usize } else { 1 as usize }
+        if n + units >= wide_unit_count() { return 0 }
+        if cp >= 65536 {
+            let v = cp - 65536
+            write_u16(base, n, 55296 + v / 1024)
+            write_u16(base, n + 1, 56320 + v % 1024)
+            n += 2
+        } else {
+            write_u16(base, n, cp)
+            n += 1
+        }
+    }
+    write_u16(base, n, 0)
+    return base
+}
+
+fn byte_at(address: usize, at: usize) -> u8 {
+    return unsafe { ((address + at) as &u8).* }
+}
+
+fn write_u16(base: usize, at: usize, value: u32) {
+    unsafe { ((base + at * 2) as &mut u16).* = value as u16 }
+}
+
+// Zero `count` UTF-16 code units at `base`.
+fn zero_units(base: usize, count: usize) {
+    mut i: usize = 0
+    while i < count {
+        write_u16(base, i, 0)
+        i += 1 as usize
+    }
+}

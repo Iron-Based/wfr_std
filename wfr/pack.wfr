@@ -1,0 +1,446 @@
+// The runtime archive writer. Ferro reads GNU `ar` containers (`.a`/`.lib`)
+// member by member, so emitting one is the same container logic in reverse:
+// a `!<arch>` header, one 60-byte member header per object, and the member
+// bytes padded to even offsets.
+//
+// The packer reads its command line from pack-request.txt in the working
+// directory (one `key value` pair per line, the same pattern as the wfc
+// driver, because Wolframite programs have no argv access):
+//
+//   core <path>            the compiled runtime core object
+//   sys <path>             the per-target sys member object
+//   raw <linux|windows>    synthesize the raw syscall stub member (linux)
+//   output <path>          the archive to write
+//
+// On Linux the archive gains a third member: nine tiny `mov eax, NR;
+// [mov r10, rcx;] syscall; ret` stubs that give the sys member its raw
+// syscall surface. Windows needs none; its sys member calls kernel32 through
+// Ferro's import machinery.
+
+extern fn wfr_std_file_read(path: String, dst: String) -> i64
+extern fn wfr_std_file_write(path: String, data: String) -> i64
+extern fn wfr_std_alloc(size: usize) -> usize
+extern fn wfr_std_free(address: usize)
+extern fn wfr_std_region_new() -> usize
+extern fn wfr_std_region_reset(arena: usize)
+extern fn wfr_std_allocation_count() -> usize
+
+fn main() -> i32 {
+    let baseline = wfr_std_allocation_count()
+    let code = region_main()
+    if wfr_std_allocation_count() != baseline { return 3 }
+    return code
+}
+
+fn region_main() -> i32 {
+    mut code: i32 = 0
+    region work {
+        let text = slurp("pack-request.txt")
+        if text.len == 0 {
+            print("error: could not read pack-request.txt")
+            code = 2
+        } else {
+            let core = request_value(text, "core")
+            let sys = request_value(text, "sys")
+            let raw = request_value(text, "raw")
+            let output = request_value(text, "output")
+            if core.len == 0 || sys.len == 0 || output.len == 0 {
+                print("error: pack-request.txt needs core, sys, and output")
+                code = 2
+            } else {
+                code = pack(core, sys, raw, output)
+            }
+        }
+    }
+    return code
+}
+
+fn pack(core: String, sys: String, raw: String, output: String) -> i32 {
+    let core_bytes = slurp(core)
+    let sys_bytes = slurp(sys)
+    if core_bytes.len == 0 || sys_bytes.len == 0 {
+        print("error: could not read a member object")
+        return 2
+    }
+    let linux = string_eq(raw, "linux")
+    mut stubs: []u8 = slice_value(0, 0)
+    if linux {
+        let built = raw_stub_member()
+        if built.len == 0 {
+            print("error: could not synthesize the syscall stubs")
+            return 1
+        }
+        stubs = built
+    }
+    let archive_size = 8 + member_size(core_bytes) + member_size(sys_bytes) + (if linux { member_size(stubs) } else { 0 as usize })
+    let buffer = wfr_std_alloc(archive_size)
+    if buffer == 0 {
+        print("error: out of memory")
+        return 1
+    }
+    fill_archive(buffer, core_bytes, sys_bytes, stubs, linux)
+    let written = wfr_std_file_write(output, slice_value(buffer, archive_size))
+    if written < 0 {
+        print("error: could not write " + output)
+        return 1
+    }
+    print("wrote " + output)
+    return 0
+}
+
+fn member_size(member: []u8) -> usize {
+    let padded = member.len as usize + member.len as usize % 2
+    return 60 + padded
+}
+
+// A String value over raw storage: one region-held descriptor whose bytes
+// the file entry points read as {data, len}.
+fn slice_value(data: usize, len: usize) -> []u8 {
+    let desc = wfr_std_alloc(16)
+    if desc == 0 { unreachable }
+    unsafe { ((desc) as &mut u64).* = data as u64 }
+    unsafe { ((desc + 8) as &mut u64).* = len as u64 }
+    return unsafe { ((desc as &[]u8).*) }
+}
+
+fn slurp(path: String) -> []u8 {
+    mut capacity: usize = 65536
+    while capacity <= 16777216 {
+        let buffer = wfr_std_alloc(capacity)
+        if buffer == 0 { return slice_value(0, 0) }
+        let read = wfr_std_file_read(path, slice_value(buffer, capacity))
+        if read >= 0 {
+            return slice_value(buffer, read as usize)
+        }
+        wfr_std_free(buffer)
+        if read != -4 { return slice_value(0, 0) }
+        capacity = capacity * 2
+    }
+    return slice_value(0, 0)
+}
+
+fn request_value(text: String, key: String) -> String {
+    let total = text.len as usize
+    mut cursor: usize = 0
+    while cursor < total {
+        let line_start = cursor
+        while cursor < total && text[cursor] != '\n' {
+            cursor += 1
+        }
+        mut line_end = cursor
+        if line_end > line_start && text[line_end - 1] == '\r' {
+            line_end -= 1
+        }
+        if cursor < total {
+            cursor += 1
+        }
+        if line_end == line_start { continue }
+        let line = text[line_start..line_end]
+        mut split: usize = 0
+        while split < line.len as usize && line[split] != ' ' {
+            split += 1
+        }
+        if string_eq(line[0..split], key) {
+            mut value_start = split
+            if split < line.len as usize {
+                value_start = split + 1
+            }
+            return line[value_start..line.len]
+        }
+    }
+    return ""
+}
+
+// ---------------------------------------------------------------------------
+// Archive container
+// ---------------------------------------------------------------------------
+
+fn fill_archive(buffer: usize, core: []u8, sys: []u8, stubs: []u8, linux: bool) {
+    put_text(buffer, 0, "!<arch>\n")
+    mut at: usize = 8
+    at = put_member(buffer, at, "core.obj/", core)
+    at = put_member(buffer, at, "sys.obj/", sys)
+    if linux {
+        let _ = put_member(buffer, at, "stubs.o/", stubs)
+    }
+}
+
+// One 60-byte member header (name, mtime 0, uid/gid 0, mode 0, size, `)
+// followed by the member bytes padded to an even offset; returns the next
+// offset.
+fn put_member(buffer: usize, at: usize, name: String, member: []u8) -> usize {
+    put_field(buffer, at, name, 16)
+    put_field(buffer, at + 16, "0", 12)
+    put_field(buffer, at + 28, "0", 6)
+    put_field(buffer, at + 34, "0", 6)
+    put_field(buffer, at + 40, "0", 8)
+    put_field(buffer, at + 48, decimal(member.len as usize), 10)
+    put_u8(buffer, at + 58, '`')
+    put_u8(buffer, at + 59, '\n')
+    copy_range(buffer + at + 60, unsafe { (&member[0]) as usize }, member.len as usize)
+    let padded = member.len as usize + member.len as usize % 2
+    return at + 60 + padded
+}
+
+fn put_field(buffer: usize, at: usize, value: String, width: usize) {
+    put_text(buffer, at, value)
+    mut pad = width - value.len as usize
+    mut i: usize = 0
+    while i < pad {
+        put_u8(buffer, at + value.len as usize + i, ' ')
+        i += 1
+    }
+}
+
+fn copy_range(dst: usize, src: usize, len: usize) {
+    mut i: usize = 0
+    while i < len {
+        unsafe { ((dst + i) as &mut u8).* = ((src + i) as &u8).* }
+        i += 1
+    }
+}
+
+fn decimal(value: usize) -> String {
+    // usize decimal, at most 20 digits, written into a region-held buffer.
+    mut digits: usize = 1
+    mut rest = value / 10
+    while rest > 0 {
+        digits += 1
+        rest = rest / 10
+    }
+    let buf = wfr_std_alloc(digits)
+    if buf == 0 { unreachable }
+    mut remaining = value
+    mut i: usize = digits
+    while i > 0 {
+        i -= 1
+        unsafe { ((buf + i) as &mut u8).* = '0' + (remaining % 10) as u8 }
+        remaining = remaining / 10
+    }
+    return slice_value(buf, digits)
+}
+
+// ---------------------------------------------------------------------------
+// The Linux raw syscall stub member
+// ---------------------------------------------------------------------------
+
+// One stub per raw syscall the Linux sys member declares: `mov eax, NR`,
+// optionally `mov r10, rcx` (the syscall ABI's fourth register differs from
+// the C ABI's), `syscall`, `ret`.
+fn stub_count() -> usize { return 9 }
+
+fn stub_number(index: usize) -> u32 {
+    let numbers: [9]u32 = [1, 0, 3, 9, 11, 257, 269, 263, 231]
+    return numbers[index]
+}
+
+fn stub_moves_r10(index: usize) -> u8 {
+    let flags: [9]u8 = [0, 0, 0, 1, 0, 1, 1, 0, 0]
+    return flags[index]
+}
+
+fn stub_name(index: usize) -> String {
+    if index == 0 { return "wfr_raw_write" }
+    if index == 1 { return "wfr_raw_read" }
+    if index == 2 { return "wfr_raw_close" }
+    if index == 3 { return "wfr_raw_mmap" }
+    if index == 4 { return "wfr_raw_munmap" }
+    if index == 5 { return "wfr_raw_openat" }
+    if index == 6 { return "wfr_raw_faccessat" }
+    if index == 7 { return "wfr_raw_unlinkat" }
+    return "wfr_raw_exit_group"
+}
+
+fn stub_size(index: usize) -> usize {
+    // mov eax (5) + [mov r10, rcx (3)] + syscall (2) + ret (1)
+    if stub_moves_r10(index) == 1 { return 11 }
+    return 8
+}
+
+// Synthesize an ELF64 ET_REL object: one .text holding the stubs, a symbol
+// table with one global function symbol per stub, and the string tables.
+//
+// Layout: ELF header (64), .text (16-aligned), .shstrtab, .symtab
+// (24 * (1 + count)), .strtab, then 64-byte section headers.
+fn raw_stub_member() -> []u8 {
+    let count = stub_count()
+    let text_offset: usize = 64
+    mut text_size: usize = 0
+    mut index: usize = 0
+    while index < count {
+        text_size += stub_size(index)
+        index += 1
+    }
+    let shstr_offset = text_offset + text_size
+    let shstr_size: usize = 33
+    let symtab_offset = shstr_offset + shstr_size
+    let symtab_size = 24 * (1 + count)
+    let strtab_offset = symtab_offset + symtab_size
+    let strtab_size = strtab_total()
+    let aligned_shoff = (strtab_offset + strtab_size + 7) / 8 * 8
+    let total = aligned_shoff + 5 * 64
+
+    let buffer = wfr_std_alloc(total)
+    if buffer == 0 { return slice_value(0, 0) }
+    zero_range(buffer, total)
+
+    // ELF header.
+    put_u8(buffer, 0, 127)
+    put_text(buffer, 1, "ELF")
+    put_u8(buffer, 4, 2)  // ELFCLASS64
+    put_u8(buffer, 5, 1)  // little-endian
+    put_u8(buffer, 6, 1)  // EV_CURRENT
+    put_u16(buffer, 16, 1)  // ET_REL
+    put_u16(buffer, 18, 62)  // EM_X86_64
+    put_u32(buffer, 20, 1)
+    put_u64(buffer, 40, aligned_shoff as u64)
+    put_u16(buffer, 52, 64)  // e_ehsize
+    put_u16(buffer, 58, 64)  // e_shentsize
+    put_u16(buffer, 60, 5)   // e_shnum
+    put_u16(buffer, 62, 2)   // e_shstrndx
+
+    // .text: the stubs. Symbol values are section-relative offsets.
+    mut offset: usize = 0
+    index = 0
+    while index < count {
+        emit_stub(buffer, text_offset + offset, index)
+        // Elf64_Sym: name (strtab offset), info = global func, shndx 1.
+        put_u32(buffer, symtab_offset + 24 + index * 24, strtab_name_offset(index) as u32)
+        put_u8(buffer, symtab_offset + 24 + index * 24 + 4, 18)
+        put_u16(buffer, symtab_offset + 24 + index * 24 + 6, 1)
+        put_u64(buffer, symtab_offset + 24 + index * 24 + 8, offset as u64)
+        put_u64(buffer, symtab_offset + 24 + index * 24 + 16, stub_size(index) as u64)
+        offset += stub_size(index)
+        index += 1
+    }
+
+    // .shstrtab: NUL, then the four section names, NUL-separated.
+    put_u8(buffer, shstr_offset, 0)
+    put_text(buffer, shstr_offset + 1, ".text")
+    put_u8(buffer, shstr_offset + 6, 0)
+    put_text(buffer, shstr_offset + 7, ".shstrtab")
+    put_u8(buffer, shstr_offset + 16, 0)
+    put_text(buffer, shstr_offset + 17, ".symtab")
+    put_u8(buffer, shstr_offset + 24, 0)
+    put_text(buffer, shstr_offset + 25, ".strtab")
+    put_u8(buffer, shstr_offset + 32, 0)
+
+    // .strtab: NUL, then the stub names, NUL-separated.
+    put_u8(buffer, strtab_offset, 0)
+    mut name_at: usize = 1
+    index = 0
+    while index < count {
+        let name = stub_name(index)
+        put_text(buffer, strtab_offset + name_at, name)
+        put_u8(buffer, strtab_offset + name_at + name.len as usize, 0)
+        name_at += name.len as usize + 1
+        index += 1
+    }
+
+    // Section headers: NULL, .text, .shstrtab, .symtab (link .strtab,
+    // one local), .strtab.
+    put_section(buffer, aligned_shoff, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    put_section(buffer, aligned_shoff + 64, 1, 1, 6, 0, text_offset, text_size, 0, 16, 0)
+    put_section(buffer, aligned_shoff + 128, 7, 3, 0, 0, shstr_offset, shstr_size, 0, 1, 0)
+    put_section(buffer, aligned_shoff + 192, 17, 2, 0, 4, symtab_offset, symtab_size, 1, 8, 24)
+    put_section(buffer, aligned_shoff + 256, 25, 3, 0, 0, strtab_offset, strtab_size, 0, 1, 0)
+
+    return slice_value(buffer, total)
+}
+
+fn strtab_total() -> usize {
+    mut size: usize = 1
+    mut index: usize = 0
+    while index < stub_count() {
+        size += stub_name(index).len as usize + 1
+        index += 1
+    }
+    return size
+}
+
+fn strtab_name_offset(target: usize) -> usize {
+    mut offset: usize = 1
+    mut index: usize = 0
+    while index < target {
+        offset += stub_name(index).len as usize + 1
+        index += 1
+    }
+    return offset
+}
+
+fn emit_stub(buffer: usize, at: usize, index: usize) {
+    // b8 NR 00 00 00: mov eax, NR
+    put_u8(buffer, at, 184)
+    put_u32(buffer, at + 1, stub_number(index))
+    mut cursor = at + 5
+    if stub_moves_r10(index) == 1 {
+        // 4c 8b d1: mov r10, rcx
+        put_u8(buffer, cursor, 76)
+        put_u8(buffer, cursor + 1, 139)
+        put_u8(buffer, cursor + 2, 209)
+        cursor += 3
+    }
+    // 0f 05: syscall
+    put_u8(buffer, cursor, 15)
+    put_u8(buffer, cursor + 1, 5)
+    // c3: ret
+    put_u8(buffer, cursor + 2, 195)
+}
+
+fn put_section(buffer: usize, at: usize, name: usize, kind: u32, flags: u64, link: u32, offset: usize, size: usize, info: u32, align: u64, entry: u64) {
+    put_u32(buffer, at, name as u32)
+    put_u32(buffer, at + 4, kind)
+    put_u64(buffer, at + 8, flags)
+    put_u64(buffer, at + 16, 0)
+    put_u64(buffer, at + 24, offset as u64)
+    put_u64(buffer, at + 32, size as u64)
+    put_u32(buffer, at + 40, link)
+    put_u32(buffer, at + 44, info)
+    put_u64(buffer, at + 48, align)
+    put_u64(buffer, at + 56, entry)
+}
+
+fn zero_range(buffer: usize, len: usize) {
+    mut i: usize = 0
+    while i < len {
+        unsafe { ((buffer + i) as &mut u8).* = 0 }
+        i += 1
+    }
+}
+
+fn put_u8(buffer: usize, at: usize, value: u8) {
+    unsafe { ((buffer + at) as &mut u8).* = value }
+}
+
+fn put_u16(buffer: usize, at: usize, value: usize) {
+    put_u8(buffer, at, (value % 256) as u8)
+    put_u8(buffer, at + 1, ((value / 256) % 256) as u8)
+}
+
+fn put_u32(buffer: usize, at: usize, value: u32) {
+    mut rest = value
+    mut i: usize = 0
+    while i < 4 {
+        put_u8(buffer, at + i, (rest % 256) as u8)
+        rest = rest / 256
+        i += 1
+    }
+}
+
+fn put_u64(buffer: usize, at: usize, value: u64) {
+    mut rest = value
+    mut i: usize = 0
+    while i < 8 {
+        put_u8(buffer, at + i, (rest % 256) as u8)
+        rest = rest / 256
+        i += 1
+    }
+}
+
+fn put_text(buffer: usize, at: usize, text: String) {
+    mut i: usize = 0
+    while i < text.len as usize {
+        put_u8(buffer, at + i, text[i])
+        i += 1
+    }
+}

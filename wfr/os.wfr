@@ -1,0 +1,324 @@
+// The OS-facing half of the runtime: allocation and region arenas, memory
+// operations, descriptor and filesystem I/O, panics, and process exit.
+//
+// Everything here is portable. The one per-target seam is the `wfr_std_sys_*`
+// surface below: raw single transfers, file operations with the uniform error
+// codes of docs/runtime.md, and the OS allocator. The Windows member
+// implements it over kernel32; the Linux member over the raw syscall stubs
+// packaged next to this object. No libc is involved on either platform.
+
+// The uniform filesystem error codes (docs/runtime.md).
+fn err_generic() -> i64 { return -1 }
+fn err_not_found() -> i64 { return -2 }
+fn err_permission() -> i64 { return -3 }
+fn err_buffer_too_small() -> i64 { return -4 }
+
+// Sentinel read_some returns when the OS reported an error rather than data.
+fn read_error() -> usize { return (0 - 1) as usize }
+
+// Longest path (in bytes) the filesystem calls accept; longer reports a
+// generic error.
+fn max_path_bytes() -> usize { return 4096 }
+
+// One Win32 transfer is capped at a 32-bit length; cap every platform so the
+// short-write loop behaves identically everywhere.
+fn chunk_max() -> usize { return 1048576 }
+
+// The per-target seam. Definitions join this object's archive: Windows from
+// the compiled sys member, Linux from the syscall-stub member.
+extern fn wfr_std_sys_write_all(fd: i64, buf: &u8, len: usize) -> usize
+extern fn wfr_std_sys_read_some(fd: i64, buf: &mut u8, len: usize) -> usize
+extern fn wfr_std_sys_file_read(path: &u8, path_len: usize, dst: &mut u8, dst_cap: usize) -> i64
+extern fn wfr_std_sys_file_write(path: &u8, path_len: usize, data: &u8, data_len: usize) -> i64
+extern fn wfr_std_sys_file_exists(path: &u8, path_len: usize) -> i32
+extern fn wfr_std_sys_file_delete(path: &u8, path_len: usize) -> i64
+extern fn wfr_std_sys_alloc(size: usize) -> usize
+extern fn wfr_std_sys_free(address: usize)
+
+// The exit status travels as a full word: the backend's narrow-parameter
+// marshaling is unusable on this path, and the OS takes the low 32 bits.
+extern fn wfr_std_sys_exit(code: usize)
+
+// ---------------------------------------------------------------------------
+// Raw memory (region metadata excluded from accounting)
+// ---------------------------------------------------------------------------
+
+fn sys_alloc(size: usize) -> usize {
+    return wfr_std_sys_alloc(size)
+}
+
+fn sys_free(address: usize) {
+    wfr_std_sys_free(address)
+}
+
+// ---------------------------------------------------------------------------
+// Region arenas
+// ---------------------------------------------------------------------------
+
+// Layout: [parent][chunks][allocations], one 8-byte slot each.
+fn region_parent_offset() -> usize { return 0 }
+fn region_chunks_offset() -> usize { return 8 }
+fn region_allocs_offset() -> usize { return 16 }
+fn region_size() -> usize { return 24 }
+
+// Chunk layout: [next][used][capacity]; the data area follows the aligned
+// header.
+fn chunk_next_offset() -> usize { return 0 }
+fn chunk_used_offset() -> usize { return 8 }
+fn chunk_capacity_offset() -> usize { return 16 }
+fn region_alignment() -> usize { return 16 }
+fn region_chunk_capacity() -> usize { return 65536 }
+fn chunk_header_size() -> usize { return 32 }
+
+// The active arena is dynamic so allocations made by callees and runtime
+// helpers join the region of their caller. The language exposes no threads,
+// so one stack is sufficient.
+mut active_region: usize = 0
+mut live_allocations: usize = 0
+
+fn read_u64(address: usize, offset: usize) -> u64 {
+    return unsafe { ((address + offset) as &u64).* }
+}
+
+fn write_u64(address: usize, offset: usize, value: u64) {
+    unsafe { ((address + offset) as &mut u64).* = value }
+}
+
+// Allocate `size` bytes from `chunk`'s data area, 16-byte aligned.
+fn alloc_from_chunk(chunk: usize, size: usize) -> usize {
+    let data_start = chunk + chunk_header_size()
+    let current = data_start + read_u64(chunk, chunk_used_offset()) as usize
+    let aligned = align_up(current)
+    let offset = aligned - data_start
+    let capacity = read_u64(chunk, chunk_capacity_offset()) as usize
+    if offset > capacity || size > capacity - offset { return 0 }
+    write_u64(chunk, chunk_used_offset(), (offset + size) as u64)
+    return aligned
+}
+
+fn align_up(address: usize) -> usize {
+    let mask = region_alignment() - 1
+    return (address + mask) / region_alignment() * region_alignment()
+}
+
+fn alloc_from_region(arena: usize, size: usize) -> usize {
+    let chunks = read_u64(arena, region_chunks_offset()) as usize
+    if chunks != 0 {
+        let allocation = alloc_from_chunk(chunks, size)
+        if allocation != 0 { return allocation }
+    }
+    let capacity = if region_chunk_capacity() > size { region_chunk_capacity() } else { size }
+    let need = chunk_header_size() + capacity
+    let address = sys_alloc(need)
+    if address == 0 { return 0 }
+    write_u64(address, chunk_next_offset(), read_u64(arena, region_chunks_offset()))
+    write_u64(address, chunk_used_offset(), 0)
+    write_u64(address, chunk_capacity_offset(), capacity as u64)
+    write_u64(arena, region_chunks_offset(), address as u64)
+    return alloc_from_chunk(address, size)
+}
+
+// Whether the active arena stack owns `address` (an individual free of
+// region-owned storage is a no-op).
+fn active_region_owns(address: usize) -> bool {
+    mut arena = active_region
+    while arena != 0 {
+        mut chunk = read_u64(arena, region_chunks_offset()) as usize
+        while chunk != 0 {
+            let data_start = chunk + chunk_header_size()
+            let data_end = data_start + read_u64(chunk, chunk_used_offset()) as usize
+            if address >= data_start && address < data_end { return true }
+            chunk = read_u64(chunk, chunk_next_offset()) as usize
+        }
+        arena = read_u64(arena, region_parent_offset()) as usize
+    }
+    return false
+}
+
+// Create and activate a fresh arena. Failure is fatal because a Wolframite
+// region has no fallible result to inspect.
+fn region_new_impl() -> usize {
+    let need = region_size()
+    let address = sys_alloc(need)
+    if address == 0 { panic_text("region creation allocation failed") }
+    write_u64(address, region_parent_offset(), active_region as u64)
+    write_u64(address, region_chunks_offset(), 0)
+    write_u64(address, region_allocs_offset(), 0)
+    active_region = address
+    return address
+}
+
+// Release every allocation in the active arena and restore its parent.
+// Resetting anything but the innermost region is rejected rather than
+// corrupting the arena stack.
+fn region_reset_impl(region_address: usize) {
+    if active_region == 0 { panic_text("invalid region reset") }
+    if active_region != region_address { panic_text("out-of-order region reset") }
+    active_region = read_u64(region_address, region_parent_offset()) as usize
+    let outstanding = read_u64(region_address, region_allocs_offset()) as usize
+    live_allocations = live_allocations - outstanding
+    mut chunk = read_u64(region_address, region_chunks_offset()) as usize
+    while chunk != 0 {
+        let next = read_u64(chunk, chunk_next_offset()) as usize
+        sys_free(chunk)
+        chunk = next
+    }
+    sys_free(region_address)
+}
+
+// Allocate outside `levels` innermost active regions: the compiler's storage
+// for an escaping closure's records. Skipping more regions than are active
+// is fatal bookkeeping misuse.
+fn region_alloc_outer_impl(size: usize, levels: usize) -> usize {
+    if size == 0 { return 0 }
+    mut target = active_region
+    mut remaining = levels
+    while remaining != 0 {
+        if target == 0 { panic_text("invalid outer-region allocation") }
+        target = read_u64(target, region_parent_offset()) as usize
+        remaining -= 1
+    }
+    if target != 0 {
+        let allocation = alloc_from_region(target, size)
+        if allocation != 0 {
+            write_u64(target, region_allocs_offset(), read_u64(target, region_allocs_offset()) + 1)
+            live_allocations += 1
+            return allocation
+        }
+        return 0
+    }
+    let allocation = sys_alloc(size)
+    if allocation != 0 { live_allocations += 1 }
+    return allocation
+}
+
+fn allocation_count_impl() -> usize {
+    return live_allocations
+}
+
+// ---------------------------------------------------------------------------
+// Allocation
+// ---------------------------------------------------------------------------
+
+// While a region is active, storage comes from that arena and is released by
+// its reset; otherwise straight from the OS. Zero-sized requests return 0.
+fn alloc_impl(size: usize) -> usize {
+    if size == 0 { return 0 }
+    if active_region != 0 {
+        let allocation = alloc_from_region(active_region, size)
+        if allocation != 0 {
+            write_u64(active_region, region_allocs_offset(), read_u64(active_region, region_allocs_offset()) + 1)
+            live_allocations += 1
+            return allocation
+        }
+        return 0
+    }
+    let allocation = sys_alloc(size)
+    if allocation != 0 { live_allocations += 1 }
+    return allocation
+}
+
+// Free an ordinary allocation. Region-owned addresses remain live until
+// their region reset, so an individual free of one is a no-op.
+fn free_impl(address: usize) {
+    if address == 0 { return }
+    if active_region_owns(address) { return }
+    sys_free(address)
+    live_allocations -= 1
+}
+
+// ---------------------------------------------------------------------------
+// Memory operations
+// ---------------------------------------------------------------------------
+
+// The non-overlapping case is all the runtime promises.
+fn memcpy_impl(dst: &mut u8, src: &u8, len: usize) -> i64 {
+    if len == 0 { return 0 }
+    let dst_raw = unsafe { (dst) as usize }
+    let src_raw = unsafe { (src) as usize }
+    mut i: usize = 0
+    while i < len {
+        unsafe { ((dst_raw + i) as &mut u8).* = ((src_raw + i) as &u8).* }
+        i += 1 as usize
+    }
+    return len as i64
+}
+
+fn memset_impl(dst: &mut u8, value: u8, len: usize) -> i64 {
+    if len == 0 { return 0 }
+    let dst_raw = unsafe { (dst) as usize }
+    mut i: usize = 0
+    while i < len {
+        unsafe { ((dst_raw + i) as &mut u8).* = value }
+        i += 1 as usize
+    }
+    return len as i64
+}
+
+// ---------------------------------------------------------------------------
+// Descriptor and filesystem I/O
+// ---------------------------------------------------------------------------
+
+// Write all `len` bytes; returns the accepted count (short only when the
+// handle failed or the process is being torn down).
+fn write_all_impl(fd: i64, buf: usize, len: usize) -> usize {
+    if len == 0 { return 0 }
+    return wfr_std_sys_write_all(fd, unsafe { buf as &u8 }, len)
+}
+
+// Read up to `len` bytes; 0 at end of input, read_error on OS error.
+fn read_some_impl(fd: i64, buf: usize, len: usize) -> usize {
+    if len == 0 { return 0 }
+    return wfr_std_sys_read_some(fd, unsafe { buf as &mut u8 }, len)
+}
+
+// Slurp the file at `path` into `dst` (capacity `dst_cap`).
+fn file_read_impl(path: usize, path_len: usize, dst: usize, dst_cap: usize) -> i64 {
+    if path_len > max_path_bytes() { return err_generic() }
+    return wfr_std_sys_file_read(unsafe { path as &u8 }, path_len, unsafe { dst as &mut u8 }, dst_cap)
+}
+
+fn file_write_impl(path: usize, path_len: usize, data: usize, data_len: usize) -> i64 {
+    if path_len > max_path_bytes() { return err_generic() }
+    return wfr_std_sys_file_write(unsafe { path as &u8 }, path_len, unsafe { data as &u8 }, data_len)
+}
+
+fn file_exists_impl(path: usize, path_len: usize) -> bool {
+    if path_len > max_path_bytes() { return false }
+    return wfr_std_sys_file_exists(unsafe { path as &u8 }, path_len) == 1
+}
+
+fn file_delete_impl(path: usize, path_len: usize) -> i64 {
+    if path_len > max_path_bytes() { return err_generic() }
+    return wfr_std_sys_file_delete(unsafe { path as &u8 }, path_len)
+}
+
+// ---------------------------------------------------------------------------
+// Panics and exit
+// ---------------------------------------------------------------------------
+
+// Write `panic: <message>\n` to stderr and terminate with status 1. The only
+// failure path the runtime owns: it cannot return and never allocates.
+fn panic_bytes(message: usize, len: usize) {
+    let prefix = "panic: "
+    let _ = wfr_std_sys_write_all(2, &prefix[0], prefix.len as usize)
+    if len != 0 {
+        let _ = wfr_std_sys_write_all(2, unsafe { message as &u8 }, len)
+    }
+    let newline = "\n"
+    let _ = wfr_std_sys_write_all(2, &newline[0], 1)
+    exit_impl(1)
+}
+
+fn panic_text(message: String) {
+    let length = message.len as usize
+    if length != 0 {
+        panic_bytes(unsafe { (&message[0]) as usize }, length)
+        return
+    }
+    panic_bytes(0, 0)
+}
+
+fn exit_impl(code: usize) {
+    wfr_std_sys_exit(code)
+}

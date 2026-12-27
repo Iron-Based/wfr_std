@@ -1,0 +1,13 @@
+// The region-misuse path: resetting any region other than the innermost one
+// terminates through the runtime panic path.
+extern fn wfr_std_region_new() -> usize
+extern fn wfr_std_region_reset(arena: usize)
+extern fn wfr_std_alloc(size: usize) -> usize
+
+fn main() -> i32 {
+    let outer = wfr_std_region_new()
+    let inner = wfr_std_region_new()
+    if wfr_std_alloc(8) == 0 { unreachable }
+    wfr_std_region_reset(outer)
+    unreachable
+}

@@ -1,0 +1,8 @@
+// The assertion path: a false assert writes the runtime's own message and
+// exits with status 1.
+extern fn wfr_std_assert(condition: i64)
+
+fn main() -> i32 {
+    wfr_std_assert(0)
+    unreachable
+}

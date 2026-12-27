@@ -1,0 +1,260 @@
+// The runtime behavior suite: one program exercising every runtime symbol
+// whose observable behavior is a deterministic output. The same binary is
+// linked once against the Zig-built runtime and once against the
+// Wolframite-built one; the two runs must print identical text and exit
+// with the same status (scripts/verify-wfc-runtime.ps1). Panic and exit
+// semantics terminate the process, so those symbols get their own
+// behavior_* companion programs in this directory.
+//
+// The suite links the runtime symbols as externs exactly the way any
+// program does, so it tests whatever runtime the link provided.
+
+extern fn wfr_std_alloc(size: usize) -> usize
+extern fn wfr_std_free(address: usize)
+extern fn wfr_std_memcpy(dst: &mut u8, src: &u8, len: usize) -> i64
+extern fn wfr_std_memset(dst: &mut u8, value: u8, len: usize) -> i64
+extern fn wfr_std_region_new() -> usize
+extern fn wfr_std_region_reset(arena: usize)
+extern fn wfr_std_region_alloc_outer(size: usize, levels: usize) -> usize
+extern fn wfr_std_allocation_count() -> usize
+extern fn wfr_std_write(fd: i64, src: &u8, len: usize) -> i64
+extern fn wfr_std_read(fd: i64, dst: &mut u8, len: usize) -> i64
+extern fn wfr_std_file_read(path: String, dst: String) -> i64
+extern fn wfr_std_file_write(path: String, data: String) -> i64
+extern fn wfr_std_file_exists(path: String) -> i32
+extern fn wfr_std_file_delete(path: String) -> i64
+extern fn wfr_std_write_bytes(ptr: &u8, len: usize)
+extern fn wfr_std_write_string(s: String)
+extern fn wfr_std_print_i64(value: i64)
+extern fn wfr_std_print_u64(value: u64)
+extern fn wfr_std_print_f64(value: f64)
+extern fn wfr_std_string_len(s: String) -> i64
+extern fn wfr_std_string_compare(a: String, b: String) -> i32
+extern fn wfr_std_string_eq(a: String, b: String) -> i32
+extern fn wfr_std_string_concat(a: String, b: String) -> String
+extern fn wfr_std_itoa(value: i64) -> String
+extern fn wfr_std_utoa(value: u64) -> String
+extern fn wfr_std_f64toa(bits: u64) -> String
+extern fn wfr_std_flush()
+
+let suite_path: String = "zig-out/wfr-std-suite.tmp"
+
+fn main() -> i32 {
+    suite_alloc()
+    suite_regions()
+    suite_memory()
+    suite_strings()
+    suite_prints()
+    suite_descriptors()
+    suite_files()
+    wfr_std_flush()
+    print("behavior ok")
+    return 0
+}
+
+fn suite_alloc() {
+    if wfr_std_alloc(0) != 0 { fail("alloc(0) != 0") }
+    wfr_std_free(0)
+    let baseline = wfr_std_allocation_count()
+    let first = wfr_std_alloc(64)
+    if first == 0 { fail("alloc(64) == 0") }
+    if first % 16 != 0 { fail("alloc alignment") }
+    if wfr_std_allocation_count() != baseline + 1 { fail("count after alloc") }
+    let second = wfr_std_alloc(64)
+    if second == first { fail("alloc reuse while live") }
+    let big = wfr_std_alloc((0 - 1) as usize)
+    if big != 0 { fail("alloc maxInt succeeded") }
+    wfr_std_free(first)
+    if wfr_std_allocation_count() != baseline + 1 { fail("free of region storage is a no-op here") }
+    wfr_std_free(second)
+    print("alloc ok")
+}
+
+fn suite_regions() {
+    let baseline = wfr_std_allocation_count()
+    let outer = wfr_std_region_new()
+    let a = wfr_std_alloc(24)
+    let inner = wfr_std_region_new()
+    let b = wfr_std_alloc(32)
+    if wfr_std_allocation_count() != baseline + 2 { fail("nested counts") }
+    let escaped = wfr_std_region_alloc_outer(48, 1)
+    if escaped == 0 { fail("outer alloc") }
+    wfr_std_region_reset(inner)
+    if wfr_std_allocation_count() != baseline + 2 { fail("outer survives inner reset") }
+    let c = wfr_std_alloc(40)
+    if c % 16 != 0 { fail("post-reset alignment") }
+    wfr_std_free(escaped)
+    if wfr_std_allocation_count() != baseline + 3 { fail("free of region-owned storage") }
+    wfr_std_region_reset(outer)
+    if wfr_std_allocation_count() != baseline { fail("region reset accounting") }
+    print("regions ok")
+}
+
+fn suite_memory() {
+    let src = wfr_std_alloc(16)
+    let dst = wfr_std_alloc(16)
+    fill(src, 16, 7)
+    if wfr_std_memset(unsafe { dst as &mut u8 }, 0, 16) != 16 { fail("memset count") }
+    if wfr_std_memcpy(unsafe { dst as &mut u8 }, unsafe { src as &u8 }, 16) != 16 { fail("memcpy count") }
+    if wfr_std_memcpy(unsafe { dst as &mut u8 }, unsafe { src as &u8 }, 0) != 0 { fail("memcpy zero") }
+    if wfr_std_memset(unsafe { dst as &mut u8 }, 0xa5, 0) != 0 { fail("memset zero") }
+    if byte_at(dst, 0) != 7 || byte_at(dst, 15) != 7 { fail("copy contents") }
+    wfr_std_free(src)
+    wfr_std_free(dst)
+    print("memory ok")
+}
+
+fn suite_strings() {
+    if wfr_std_string_len("abcd") != 4 { fail("string_len") }
+    if wfr_std_string_len("") != 0 { fail("string_len empty") }
+    if wfr_std_string_compare("abc", "abc") != 0 { fail("compare eq") }
+    if wfr_std_string_compare("abc", "abd") != -1 { fail("compare lt") }
+    if wfr_std_string_compare("abd", "abc") != 1 { fail("compare gt") }
+    if wfr_std_string_compare("ab", "abc") != -1 { fail("compare prefix") }
+    if wfr_std_string_eq("same", "same") != 1 { fail("string_eq true") }
+    if wfr_std_string_eq("same", "other") != 0 { fail("string_eq false") }
+    let joined = wfr_std_string_concat("foo", "bar")
+    if wfr_std_string_len(joined) != 6 { fail("concat len") }
+    if !eq_bytes(joined, "foobar") { fail("concat bytes") }
+    let neg = wfr_std_itoa(-9223372036854775807 - 1)
+    if !eq_bytes(neg, "-9223372036854775808") { fail("itoa minInt") }
+    let pos = wfr_std_itoa(9223372036854775807)
+    if !eq_bytes(pos, "9223372036854775807") { fail("itoa maxInt") }
+    let unsigned = wfr_std_utoa((0 - 1) as u64)
+    if !eq_bytes(unsigned, "18446744073709551615") { fail("utoa max") }
+    let zero = wfr_std_utoa(0)
+    if !eq_bytes(zero, "0") { fail("utoa zero") }
+    let whole = wfr_std_f64toa(bits_of(1.0))
+    if !eq_bytes(whole, "1") { fail("f64toa 1.0") }
+    let fraction = wfr_std_f64toa(bits_of(3.75))
+    if !eq_bytes(fraction, "3.75") { fail("f64toa 3.75") }
+    let tenth = wfr_std_f64toa(bits_of(0.1))
+    if !eq_bytes(tenth, "0.1") { fail("f64toa 0.1") }
+    print("strings ok")
+}
+
+fn suite_prints() {
+    wfr_std_print_i64(-42)
+    wfr_std_print_i64(0)
+    wfr_std_print_u64((0 - 1) as u64)
+    wfr_std_print_f64(-2.25)
+    // wfr_std_print_hex is excluded: the seed's own entry writes undefined
+    // stack bytes for the digits (a latent seed bug no corpus input
+    // reaches); the port writes the correct digits instead — recorded as an
+    // explicit divergence in docs/selfhost-port-notes.md §4.2.
+    wfr_std_write_string("write-string")
+    let newline = "\n"
+    let _ = wfr_std_write(1, &newline[0], 1)
+    wfr_std_write_bytes(&newline[0], 0)
+    print("prints ok")
+}
+
+fn suite_descriptors() {
+    {
+        mut scratch: [4]u8 = [0, 0, 0, 0]
+        if wfr_std_write(-1, &scratch[0], 4) != -1 { fail("write bad descriptor") }
+    }
+    {
+        mut scratch: [4]u8 = [0, 0, 0, 0]
+        if wfr_std_write(-1, &scratch[0], 0) != 0 { fail("write zero to bad descriptor") }
+    }
+    {
+        mut scratch: [4]u8 = [0, 0, 0, 0]
+        if wfr_std_read(-1, &mut scratch[0], 4) != -1 { fail("read bad descriptor") }
+    }
+    {
+        mut scratch: [4]u8 = [0, 0, 0, 0]
+        if wfr_std_read(0, &mut scratch[0], 0) != 0 { fail("read zero") }
+    }
+    print("descriptors ok")
+}
+
+fn suite_files() {
+    let _ = wfr_std_file_delete(suite_path)
+    let payload = "suite file payload"
+    let wcount = wfr_std_file_write(suite_path, payload)
+    if wcount != 18 { fail("file_write count") }
+    {
+        mut buf: [64]u8 = zero64()
+        {
+            if wfr_std_file_read(suite_path, view(&mut buf[0], 64)) != 18 { fail("file_read count") }
+        }
+        if !eq_raw(unsafe { (&buf[0]) as usize }, 18, payload) { fail("file_read bytes") }
+        {
+            if wfr_std_file_read(suite_path, view(&mut buf[0], 4)) != -4 { fail("file_read too small") }
+        }
+        {
+            if wfr_std_file_read("zig-out/no-such-suite-file.tmp", view(&mut buf[0], 64)) != -2 { fail("file_read missing") }
+        }
+        if wfr_std_file_write(suite_path, "") != 0 { fail("file_write empty") }
+        {
+            if wfr_std_file_read(suite_path, view(&mut buf[0], 64)) != 0 { fail("file_read empty") }
+        }
+    }
+    if wfr_std_file_exists("zig-out/no-such-suite-file.tmp") != 0 { fail("file_exists missing") }
+    if wfr_std_file_delete("zig-out/no-such-suite-file.tmp") != -2 { fail("file_delete missing") }
+    if wfr_std_file_delete(suite_path) != 1 { fail("file_delete") }
+    if wfr_std_file_exists(suite_path) != 0 { fail("file_exists after delete") }
+    print("files ok")
+}
+
+fn fail(message: String) {
+    print("FAIL: " + message)
+    wfr_std_flush()
+    wfr_std_exit(1)
+}
+
+extern fn wfr_std_exit(code: i32)
+
+fn view(buf: &mut u8, len: usize) -> String {
+    let desc = wfr_std_alloc(16)
+    if desc == 0 { unreachable }
+    unsafe { ((desc) as &mut u64).* = unsafe { (buf) as usize } as u64 }
+    unsafe { ((desc + 8) as &mut u64).* = len as u64 }
+    return unsafe { ((desc as &String).*) }
+}
+
+fn fill(address: usize, len: usize, value: u8) {
+    mut i: usize = 0
+    while i < len {
+        unsafe { ((address + i) as &mut u8).* = value }
+        i += 1
+    }
+}
+
+fn byte_at(address: usize, at: usize) -> u8 {
+    return unsafe { ((address + at) as &u8).* }
+}
+
+fn eq_bytes(actual: String, expected: String) -> bool {
+    if wfr_std_string_len(actual) != wfr_std_string_len(expected) { return false }
+    let len = wfr_std_string_len(actual) as usize
+    mut i: usize = 0
+    while i < len {
+        if actual[i] != expected[i] { return false }
+        i += 1
+    }
+    return true
+}
+
+fn eq_raw(address: usize, len: usize, expected: String) -> bool {
+    if expected.len as usize != len { return false }
+    mut i: usize = 0
+    while i < len {
+        if byte_at(address, i) != expected[i] { return false }
+        i += 1
+    }
+    return true
+}
+
+fn bits_of(value: f64) -> u64 {
+    return unsafe { value as u64 }
+}
+
+fn zero64() -> [64]u8 {
+    return [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]
+}

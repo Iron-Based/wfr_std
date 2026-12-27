@@ -1,0 +1,8 @@
+// The panic-semantics companion: `panic: <message>` on stderr, status 1,
+// no defer and no region cleanup.
+extern fn wfr_std_panic(message: String)
+
+fn main() -> i32 {
+    wfr_std_panic("suite panic")
+    unreachable
+}

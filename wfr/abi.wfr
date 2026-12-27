@@ -1,0 +1,73 @@
+// The ABI shared between the compiler and this runtime: layout, not behavior.
+//
+// A Wolframite `String` value is the address of a 16-byte descriptor,
+// `[data pointer][i64 length]`, and runtime string entry points receive that
+// address in the C ABI. The length is authoritative; the bytes are never
+// NUL-terminated as far as a program is concerned. This must stay in lockstep
+// with the descriptor the lowerer emits (docs/runtime.md).
+
+import os
+
+fn data_offset() -> usize { return 0 }
+
+fn len_offset() -> usize { return 8 }
+
+fn descriptor_size() -> usize { return 16 }
+
+// The descriptor's data pointer, read by offset like a foreign frame.
+fn header_data(s: &String) -> usize {
+    return unsafe { (((s) as usize) as &u64).* } as usize
+}
+
+// The descriptor's length as the header carries it (programs rely on the
+// raw field for wfr_std_string_len).
+fn header_len_raw(s: &String) -> i64 {
+    return unsafe { (((s) as usize + len_offset()) as &i64).* }
+}
+
+// The descriptor's length clamped to zero: a negative or oversized length is
+// a malformed header from miscompiled code and must not become a wild read.
+fn header_len(s: &String) -> usize {
+    let raw = header_len_raw(s)
+    if raw <= 0 { return 0 }
+    return raw as usize
+}
+
+// Write a descriptor header at `address`: data pointer, then length.
+fn write_descriptor(address: usize, data: usize, len: usize) {
+    unsafe { ((address + data_offset()) as &mut u64).* = data as u64 }
+    unsafe { ((address + len_offset()) as &mut u64).* = len as u64 }
+}
+
+// One runtime-owned allocation holding a descriptor followed by `len` bytes
+// copied from `data`. The descriptor's data pointer names the allocation's
+// own byte range — never the (possibly dead) source storage. Returns the
+// allocation's address, or 0 on allocation failure (the caller turns that
+// into the panic path: a safe String cannot represent a null descriptor).
+fn build_string(data: usize, len: usize) -> usize {
+    let need = descriptor_size() + len
+    let allocation = os.alloc_impl(need)
+    if allocation == 0 { return 0 }
+    if len != 0 {
+        if !copy_bytes(allocation + descriptor_size(), data, len) { return 0 }
+    }
+    write_descriptor(allocation, allocation + descriptor_size(), len)
+    return allocation
+}
+
+// A slice value over raw storage, built in the ambient region the same way
+// the toolchain's own raw_slice helper does it.
+fn raw_slice[T](data: usize, len: usize) -> []T {
+    let need = descriptor_size()
+    let desc = os.alloc_impl(need)
+    if desc == 0 { unreachable }
+    write_descriptor(desc, data, len)
+    return unsafe { ((desc as &[]T).*) }
+}
+
+// Copy `len` bytes from `src` into `dst`; both are valid for `len`.
+fn copy_bytes(dst: usize, src: usize, len: usize) -> bool {
+    if len == 0 { return true }
+    let copied = os.memcpy_impl(unsafe { dst as &mut u8 }, unsafe { src as &u8 }, len)
+    return copied == len as i64
+}

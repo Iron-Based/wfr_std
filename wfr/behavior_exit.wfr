@@ -1,0 +1,8 @@
+// The exit-semantics companion: terminates with status 23 through the
+// runtime contract, like examples/runtime.wfr's exit path.
+extern fn wfr_std_exit(code: i32)
+
+fn main() -> i32 {
+    wfr_std_exit(23)
+    unreachable
+}

@@ -1,0 +1,399 @@
+// The Wolframite runtime library — the program root of the wfr_std port.
+//
+// Every `wfr_std_*` definition here is a runtime-contract entry point: built
+// with the runtime-exports mode, it carries the platform's native C ABI under
+// its exact name, which is the shape the compiler's `extern_call` expects —
+// the lowerer names the symbol and pushes arguments, with no dynamic
+// dispatch or bookkeeping in between (docs/runtime.md). The definitions call
+// only internal helpers in os/abi/fmt; contract functions never call each
+// other through the internal ABI.
+//
+// There is no libc here. I/O and memory allocation go to the OS directly;
+// formatting and panic paths use fixed-size stack buffers.
+//
+// Conventions:
+//   - `void` really returns void.
+//   - Fallible entry points return `i64` — a nonnegative byte count, or `-1`
+//     when the OS refused the transfer.
+//   - Predicates return `i32`, `1` for true and `0` for false.
+
+import abi
+import fmt
+import os
+
+// ---------------------------------------------------------------------------
+// print and the convenience writers
+// ---------------------------------------------------------------------------
+
+// The u64 maximum, spelled through the bit pattern because a source literal
+// cannot exceed the i64 range.
+fn usize_max() -> usize {
+    return (0 - 1) as usize
+}
+
+// `print(value: String)` — the one function the prelude injects into every
+// program. Writes `value` followed by a newline to stdout.
+fn wfr_std_print(s: &String) {
+    let data = abi.header_data(s)
+    let len = abi.header_len(s)
+    write_stdout(data, len)
+    let newline = "\n"
+    write_stdout(unsafe { (&newline[0]) as usize }, 1)
+}
+
+// Write raw bytes to stdout with no trailing newline and no formatting.
+fn wfr_std_write_bytes(ptr: &u8, len: usize) {
+    let _ = os.write_all_impl(1, unsafe { (ptr) as usize }, len)
+}
+
+// Write `s` to stdout with no trailing newline.
+fn wfr_std_write_string(s: &String) {
+    let data = abi.header_data(s)
+    let len = abi.header_len(s)
+    write_stdout(data, len)
+}
+
+fn write_stdout(data: usize, len: usize) {
+    if len == 0 { return }
+    let _ = os.write_all_impl(1, data, len)
+}
+
+// Write a decimal integer and a newline to stdout.
+fn wfr_std_print_i64(value: i64) {
+    mut buf: [20]u8 = zero_scratch20()
+    let cap = fmt.i64_max_len()
+    let digits = fmt.decimal_i64(unsafe { (&buf[0]) as usize }, cap, value)
+    write_stdout(unsafe { (&buf[0]) as usize }, digits)
+    let newline = "\n"
+    write_stdout(unsafe { (&newline[0]) as usize }, 1)
+}
+
+// Write a decimal integer and a newline to stdout.
+fn wfr_std_print_u64(value: u64) {
+    mut buf: [20]u8 = zero_scratch20()
+    let cap = fmt.u64_max_len()
+    let digits = fmt.decimal_u64(unsafe { (&buf[0]) as usize }, cap, value)
+    write_stdout(unsafe { (&buf[0]) as usize }, digits)
+    let newline = "\n"
+    write_stdout(unsafe { (&newline[0]) as usize }, 1)
+}
+
+// Write a decimal float and a newline to stdout.
+fn wfr_std_print_f64(value: f64) {
+    mut buf: [64]u8 = zero_scratch64()
+    let digits = fmt.decimal_f64(unsafe { (&buf[0]) as usize }, 64, value)
+    write_stdout(unsafe { (&buf[0]) as usize }, digits)
+    let newline = "\n"
+    write_stdout(unsafe { (&newline[0]) as usize }, 1)
+}
+
+// Write a `0x`-prefixed hexadecimal integer and a newline to stdout.
+fn wfr_std_print_hex(value: u64) {
+    mut buf: [22]u8 = zero_scratch22()
+    let digits = fmt.hex_u64(unsafe { (&buf[0]) as usize }, 22, value)
+    write_stdout(unsafe { (&buf[0]) as usize }, digits)
+    let newline = "\n"
+    write_stdout(unsafe { (&newline[0]) as usize }, 1)
+}
+
+fn zero_scratch20() -> [20]u8 {
+    return [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+fn zero_scratch22() -> [22]u8 {
+    return [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+fn zero_scratch64() -> [64]u8 {
+    return [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Descriptor I/O and filesystem
+// ---------------------------------------------------------------------------
+
+// Write all `len` bytes to a stream. Returns `len` or `-1` on failure.
+//
+// Descriptors 0, 1, and 2 name stdin, stdout, and stderr on every target.
+// Other values are target-native handles.
+fn wfr_std_write(fd: i64, ptr: &u8, len: usize) -> i64 {
+    let done = os.write_all_impl(fd, unsafe { (ptr) as usize }, len)
+    if done != len { return -1 }
+    return len as i64
+}
+
+// Read up to `len` bytes into `ptr`. Returns the byte count, `0` at end of
+// input, or `-1` on error.
+fn wfr_std_read(fd: i64, ptr: &mut u8, len: usize) -> i64 {
+    let got = os.read_some_impl(fd, unsafe { (ptr) as usize }, len)
+    if got == os.read_error() { return -1 }
+    return got as i64
+}
+
+// Read the whole file at `path` into `dst` (capacity `dst.len`).
+//
+// Returns the byte count, or a negative error code: -1 generic, -2 not
+// found, -3 permission, and -4 when the file is larger than the buffer (in
+// which case nothing is read, so the caller can grow it and retry).
+fn wfr_std_file_read(path: &String, dst: &String) -> i64 {
+    let path_data = abi.header_data(path)
+    let path_len = abi.header_len(path)
+    let dst_data = abi.header_data(dst)
+    let dst_cap = abi.header_len(dst)
+    return os.file_read_impl(path_data, path_len, dst_data, dst_cap)
+}
+
+// Create or truncate the file at `path` and write all of `data` to it.
+// Returns the byte count written, or a negative error code.
+fn wfr_std_file_write(path: &String, data: &String) -> i64 {
+    let path_data = abi.header_data(path)
+    let path_len = abi.header_len(path)
+    let data_addr = abi.header_data(data)
+    let data_len = abi.header_len(data)
+    return os.file_write_impl(path_data, path_len, data_addr, data_len)
+}
+
+// Return `1` when `path` exists, `0` otherwise (including on error).
+fn wfr_std_file_exists(path: &String) -> i32 {
+    let path_data = abi.header_data(path)
+    let path_len = abi.header_len(path)
+    if os.file_exists_impl(path_data, path_len) { return 1 }
+    return 0
+}
+
+// Delete the file at `path`. Returns `1` on success, or a negative error
+// code (-2 for a missing path, -3 when the directory denies the removal).
+fn wfr_std_file_delete(path: &String) -> i64 {
+    let path_data = abi.header_data(path)
+    let path_len = abi.header_len(path)
+    return os.file_delete_impl(path_data, path_len)
+}
+
+// Flush is a no-op: this runtime never buffers across entry points.
+fn wfr_std_flush() {
+}
+
+// End the process with `code` as its exit status. The per-target exit goes
+// through the sys member directly: the same C-ABI extern surface the rest of
+// the OS seam uses, with the status as a full word.
+extern fn wfr_std_sys_exit(code: usize)
+
+fn wfr_std_exit(code: i32) {
+    wfr_std_sys_exit(code as usize)
+    unreachable
+}
+
+// Initialize Linux TLS from Ferro's ELF program-header table. A
+// Wolframite-built image carries no TLS template (the runtime owns no
+// thread-local state), so this scans the headers and returns; other targets
+// have loader-managed TLS and never call this entry point.
+fn wfr_std_init_tls(phdrs: usize, phnum: usize) {
+    // Each Elf64_Phdr is 56 bytes: p_type (u32) at 0.
+    mut index: usize = 0
+    while index < phnum {
+        let header = phdrs + index * 56
+        let p_type = unsafe { (header as &u32).* } as u64
+        if p_type == 7 {
+            // PT_TLS: nothing to initialize; see the comment above.
+            return
+        }
+        index += 1 as usize
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Strings
+// ---------------------------------------------------------------------------
+
+// The length of a `String` header, as seen from inside a program.
+fn wfr_std_string_len(s: &String) -> i64 {
+    return abi.header_len_raw(s)
+}
+
+// Compare two byte slices lexicographically. Returns `-1`, `0`, or `1`.
+fn wfr_std_string_compare(a: &String, b: &String) -> i32 {
+    return compare_impl(a, b)
+}
+
+// Compare two byte slices by content. Returns `1` or `0`.
+fn wfr_std_string_eq(a: &String, b: &String) -> i32 {
+    if compare_impl(a, b) == 0 { return 1 }
+    return 0
+}
+
+// The shared comparison. Contract functions never call each other through
+// the internal ABI (a bare-ABI callee would read the null environment as
+// its first parameter), so both entries wrap this internal helper.
+fn compare_impl(a: &String, b: &String) -> i32 {
+    let left = abi.header_data(a)
+    let left_len = abi.header_len(a)
+    let right = abi.header_data(b)
+    let right_len = abi.header_len(b)
+    let common = if left_len < right_len { left_len } else { right_len }
+    mut i: usize = 0
+    while i < common {
+        let left_byte = unsafe { ((left + i) as &u8).* }
+        let right_byte = unsafe { ((right + i) as &u8).* }
+        if left_byte < right_byte { return -1 }
+        if left_byte > right_byte { return 1 }
+        i += 1 as usize
+    }
+    if left_len < right_len { return -1 }
+    if left_len > right_len { return 1 }
+    return 0
+}
+
+// Allocate one runtime-owned descriptor and byte range containing `a ++ b`.
+// The returned value is the representation a Wolframite slice value expects.
+// Allocation failure or size overflow is fatal because the safe String type
+// cannot represent a null descriptor.
+fn wfr_std_string_concat(a: &String, b: &String) -> String {
+    let left = abi.header_data(a)
+    let left_len = abi.header_len(a)
+    let right = abi.header_data(b)
+    let right_len = abi.header_len(b)
+    if right_len > usize_max() - left_len {
+        os.panic_text("string concatenation size overflow")
+    }
+    let total = left_len + right_len
+    if total as i64 < 0 || total > usize_max() - 16 {
+        os.panic_text("string concatenation size overflow")
+    }
+    let allocation = os.alloc_impl(16 + total)
+    if allocation == 0 {
+        os.panic_text("string concatenation allocation failed")
+    }
+    abi.write_descriptor(allocation, allocation + 16, total)
+    if left_len != 0 {
+        if !abi.copy_bytes(allocation + 16, left, left_len) { unreachable }
+    }
+    if right_len != 0 {
+        if !abi.copy_bytes(allocation + 16 + left_len, right, right_len) { unreachable }
+    }
+    return unsafe { ((allocation as &String).*) }
+}
+
+// ---------------------------------------------------------------------------
+// Integer and float conversion
+// ---------------------------------------------------------------------------
+
+// Allocate a runtime-owned String containing `value` in decimal.
+fn wfr_std_itoa(value: i64) -> String {
+    mut buf: [20]u8 = zero_scratch20()
+    let cap = fmt.i64_max_len()
+    let digits = fmt.decimal_i64(unsafe { (&buf[0]) as usize }, cap, value)
+    // Hoist the helper's result: a call-result aggregate must not be
+    // returned directly (the port conventions' call-result rule).
+    let owned = owned_decimal(unsafe { (&buf[0]) as usize }, digits)
+    return owned
+}
+
+// Allocate a runtime-owned String containing `value` in decimal.
+fn wfr_std_utoa(value: u64) -> String {
+    mut buf: [20]u8 = zero_scratch20()
+    let cap = fmt.u64_max_len()
+    let digits = fmt.decimal_u64(unsafe { (&buf[0]) as usize }, cap, value)
+    let owned = owned_decimal(unsafe { (&buf[0]) as usize }, digits)
+    return owned
+}
+
+// Allocate a runtime-owned String containing the f64 bit pattern's canonical
+// decimal.
+fn wfr_std_f64toa(bits: u64) -> String {
+    mut buf: [64]u8 = zero_scratch64()
+    let digits = fmt.decimal_f64_bits(unsafe { (&buf[0]) as usize }, 64, bits)
+    let owned = owned_decimal(unsafe { (&buf[0]) as usize }, digits)
+    return owned
+}
+
+fn owned_decimal(buf: usize, len: usize) -> String {
+    let allocation = abi.build_string(buf, len)
+    if allocation == 0 {
+        os.panic_text("integer conversion allocation failed")
+    }
+    return unsafe { ((allocation as &String).*) }
+}
+
+// ---------------------------------------------------------------------------
+// Assertions and panics
+// ---------------------------------------------------------------------------
+
+// Assert that `cond` is nonzero; panic otherwise.
+fn wfr_std_assert(cond: i64) {
+    if cond != 0 { return }
+    let message = "assertion failed"
+    os.panic_bytes(unsafe { (&message[0]) as usize }, message.len as usize)
+}
+
+// Write a runtime panic message to stderr and terminate with status `1`.
+//
+// This is the only failure path the runtime owns. It cannot return, and it
+// never allocates, so it stays usable from anywhere.
+fn wfr_std_panic(s: &String) {
+    let data = abi.header_data(s)
+    let len = abi.header_len(s)
+    os.panic_bytes(data, len)
+}
+
+// ---------------------------------------------------------------------------
+// Allocation and regions
+// ---------------------------------------------------------------------------
+
+// Allocate `size` bytes, returning their address or `0` on failure.
+//
+// A zero-sized request returns `0`. The allocation is not zero-initialized;
+// use wfr_std_memset when its initial contents matter. While a region is
+// active, storage comes from that region and is released by its reset.
+fn wfr_std_alloc(size: usize) -> usize {
+    return os.alloc_impl(size)
+}
+
+// Release an address returned by wfr_std_alloc or an outer-region
+// allocation. free(0) is a no-op. Region-owned addresses remain live until
+// their region reset, so an individual free of one is deliberately a no-op.
+fn wfr_std_free(address: usize) {
+    os.free_impl(address)
+}
+
+// Create and activate a fresh arena; returns its opaque handle.
+fn wfr_std_region_new() -> usize {
+    return os.region_new_impl()
+}
+
+// Release every allocation in the active arena and restore its parent.
+fn wfr_std_region_reset(region_address: usize) {
+    os.region_reset_impl(region_address)
+}
+
+// Allocate outside `levels` innermost active regions: the compiler's storage
+// for an escaping closure's records.
+fn wfr_std_region_alloc_outer(size: usize, levels: usize) -> usize {
+    return os.region_alloc_outer_impl(size, levels)
+}
+
+// Number of live allocations returned by wfr_std_alloc. Region metadata is
+// excluded; resetting a region removes exactly its outstanding allocations.
+fn wfr_std_allocation_count() -> usize {
+    return os.allocation_count_impl()
+}
+
+// ---------------------------------------------------------------------------
+// Memory operations
+// ---------------------------------------------------------------------------
+
+// Copy `len` bytes from `src` into `dst` and return the count, or `-1`.
+//
+// The non-overlapping case is all the runtime promises; nothing here checks
+// for overlap because no internal caller can produce it.
+fn wfr_std_memcpy(dst: &mut u8, src: &u8, len: usize) -> i64 {
+    return os.memcpy_impl(dst, src, len)
+}
+
+// Set `len` bytes at `dst` to `value` and return the count.
+fn wfr_std_memset(dst: &mut u8, value: u8, len: usize) -> i64 {
+    return os.memset_impl(dst, value, len)
+}
