@@ -426,20 +426,45 @@ const linux = if (builtin.os.tag == .linux) struct {
         else
             @ptrCast(&env_ptrs);
 
+        // A close-on-exec pipe distinguishes a failed execve from a child
+        // that legitimately exits with status 127. On success the kernel
+        // closes the child's write end automatically; on failure the child
+        // writes a byte before exiting.
+        var err_pipe: [2]std.os.linux.fd_t = undefined;
+        if (std.os.linux.errno(std.os.linux.pipe2(&err_pipe, .{ .CLOEXEC = true })) != .SUCCESS)
+            return process_spawn_failed;
+        defer _ = std.os.linux.close(err_pipe[0]);
+
         const pid = std.os.linux.fork();
-        if (std.os.linux.errno(pid) != .SUCCESS) return process_spawn_failed;
+        if (std.os.linux.errno(pid) != .SUCCESS) {
+            _ = std.os.linux.close(err_pipe[1]);
+            return process_spawn_failed;
+        }
         if (pid == 0) {
             // Child: replace the image; the runtime's exit path is unsafe in
             // the forked copy, so a failed exec goes straight to the kernel.
+            _ = std.os.linux.close(err_pipe[0]);
             const rc = std.os.linux.execve(path, @ptrCast(&arg_ptrs), envp);
+            _ = std.os.linux.write(err_pipe[1], "x", 1);
             _ = rc;
             std.os.linux.exit(127);
         }
+        _ = std.os.linux.close(err_pipe[1]);
 
-        var status: u32 = 0;
+        var exec_err: [1]u8 = undefined;
+        const reported = std.os.linux.read(err_pipe[0], &exec_err, 1);
+        if (std.os.linux.errno(reported) != .SUCCESS) return process_spawn_failed;
+        if (reported != 0) {
+            var ignored: i32 = 0;
+            _ = std.os.linux.wait4(@intCast(pid), &ignored, 0, null);
+            return process_spawn_failed;
+        }
+
+        var status: i32 = 0;
         const waited = std.os.linux.wait4(@intCast(pid), &status, 0, null);
         if (std.os.linux.errno(waited) != .SUCCESS) return process_spawn_failed;
-        if (status & 0x7f == 0) return @intCast((status >> 8) & 0xff);
+        const raw_status: u32 = @bitCast(status);
+        if (raw_status & 0x7f == 0) return @intCast((raw_status >> 8) & 0xff);
         return process_abnormal;
     }
 } else struct {};
