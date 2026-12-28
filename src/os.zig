@@ -158,6 +158,200 @@ const windows = if (builtin.os.tag == .windows) struct {
         out[n] = 0;
         return @ptrCast(out.ptr);
     }
+
+    const STARTF_USESTDHANDLES: u32 = 0x100;
+    const HANDLE_FLAG_INHERIT: u32 = 0x1;
+    const INFINITE: u32 = 0xFFFF_FFFF;
+
+    extern "kernel32" fn CreateProcessW(
+        name: ?[*:0]const u16,
+        cmdline: ?[*:0]u16,
+        proc_attrs: ?*anyopaque,
+        thread_attrs: ?*anyopaque,
+        inherit_handles: i32,
+        flags: u32,
+        env: ?*anyopaque,
+        cwd: ?[*:0]const u16,
+        si: *STARTUPINFOW,
+        pi: *PROCESS_INFORMATION,
+    ) callconv(.winapi) i32;
+    extern "kernel32" fn WaitForSingleObject(handle: ?*anyopaque, ms: u32) callconv(.winapi) u32;
+    extern "kernel32" fn GetExitCodeProcess(handle: ?*anyopaque, code: *u32) callconv(.winapi) i32;
+    extern "kernel32" fn SetHandleInformation(handle: ?*anyopaque, mask: u32, flags: u32) callconv(.winapi) i32;
+
+    // Field-for-field Win64 layouts; Zig's extern structs match the OS.
+    const STARTUPINFOW = extern struct {
+        cb: u32 = 0,
+        reserved: ?[*:0]u16 = null,
+        desktop: ?[*:0]u16 = null,
+        title: ?[*:0]u16 = null,
+        x: u32 = 0,
+        y: u32 = 0,
+        x_size: u32 = 0,
+        y_size: u32 = 0,
+        x_count_chars: u32 = 0,
+        y_count_chars: u32 = 0,
+        fill_attribute: u32 = 0,
+        flags: u32 = 0,
+        show_window: u16 = 0,
+        reserved2_len: u16 = 0,
+        reserved2: ?[*]u8 = null,
+        std_input: ?*anyopaque = null,
+        std_output: ?*anyopaque = null,
+        std_error: ?*anyopaque = null,
+    };
+    const PROCESS_INFORMATION = extern struct {
+        process: ?*anyopaque,
+        thread: ?*anyopaque,
+        process_id: u32,
+        thread_id: u32,
+    };
+
+    /// The wide command line cap (UTF-16 code units, including the NUL).
+    const max_cmdline_utf16: usize = 32768;
+
+    /// Build the quoted, NUL-terminated UTF-16 command line for `argv`.
+    /// Returns null when the line does not fit or is not valid UTF-8.
+    ///
+    /// Quoting is the standard rule: arguments containing whitespace or
+    /// quotes are wrapped in quotes, backslashes preceding a quote are
+    /// doubled (plus one more), and trailing backslashes are doubled.
+    fn commandLine(argv: []const []const u8, out: *[max_cmdline_utf16]u16) ?[*:0]u16 {
+        var n: usize = 0;
+        for (argv, 0..) |arg, arg_i| {
+            if (arg_i != 0) {
+                out[n] = ' ';
+                n += 1;
+            }
+            var needs_quotes = arg.len == 0;
+            for (arg) |c| {
+                if (c == ' ' or c == '\t' or c == '"') needs_quotes = true;
+            }
+            if (!needs_quotes) {
+                if (appendUtf16Arg(out, &n, arg, false) == null) return null;
+                continue;
+            }
+            if (n + 1 >= max_cmdline_utf16 - 1) return null;
+            out[n] = '"';
+            n += 1;
+            if (appendUtf16Arg(out, &n, arg, true) == null) return null;
+            if (n + 1 >= max_cmdline_utf16 - 1) return null;
+            out[n] = '"';
+            n += 1;
+        }
+        out[n] = 0;
+        return @ptrCast(out.ptr);
+    }
+
+    /// Encode one argument as UTF-16 at `n`. With `quoted`, backslashes
+    /// preceding a quote emit 2n+1 backslashes and trailing backslashes emit
+    /// 2n, per the MSVCRT command-line rule.
+    fn appendUtf16Arg(out: *[max_cmdline_utf16]u16, n: *usize, arg: []const u8, quoted: bool) ?void {
+        var backslashes: usize = 0;
+        var i: usize = 0;
+        while (i < arg.len) {
+            const b0 = arg[i];
+            var cp: u32 = 0;
+            var adv: usize = 0;
+            if (b0 < 0x80) {
+                cp = b0;
+                adv = 1;
+            } else if (b0 & 0xE0 == 0xC0) {
+                cp = b0 & 0x1F;
+                adv = 2;
+            } else if (b0 & 0xF0 == 0xE0) {
+                cp = b0 & 0x0F;
+                adv = 3;
+            } else if (b0 & 0xF8 == 0xF0) {
+                cp = b0 & 0x07;
+                adv = 4;
+            } else return null;
+            if (i + adv > arg.len) return null;
+            var k: usize = 1;
+            while (k < adv) : (k += 1) {
+                const c = arg[i + k];
+                if (c & 0xC0 != 0x80) return null;
+                cp = (cp << 6) | (c & 0x3F);
+            }
+            i += adv;
+            if (cp > 0x10FFFF or (cp >= 0xD800 and cp <= 0xDFFF)) return null;
+
+            if (quoted and cp == '\\') {
+                backslashes += 1;
+                continue;
+            }
+            if (quoted and cp == '"') {
+                var j: usize = 0;
+                while (j <= backslashes) : (j += 1) {
+                    if (n.* + 1 >= max_cmdline_utf16 - 1) return null;
+                    out[n.*] = '\\';
+                    n.* += 1;
+                }
+                backslashes = 0;
+            } else if (backslashes > 0) {
+                var j: usize = 0;
+                while (j < backslashes) : (j += 1) {
+                    if (n.* + 1 >= max_cmdline_utf16 - 1) return null;
+                    out[n.*] = '\\';
+                    n.* += 1;
+                }
+                backslashes = 0;
+            }
+            const units: usize = if (cp >= 0x10000) 2 else 1;
+            if (n.* + units >= max_cmdline_utf16 - 1) return null;
+            if (cp >= 0x10000) {
+                const v = cp - 0x10000;
+                out[n.*] = @intCast(0xD800 + (v >> 10));
+                out[n.* + 1] = @intCast(0xDC00 + (v & 0x3FF));
+                n.* += 2;
+            } else {
+                out[n.*] = @intCast(cp);
+                n.* += 1;
+            }
+        }
+        if (quoted and backslashes > 0) {
+            var j: usize = 0;
+            while (j < backslashes * 2) : (j += 1) {
+                if (n.* + 1 >= max_cmdline_utf16 - 1) return null;
+                out[n.*] = '\\';
+                n.* += 1;
+            }
+        }
+    }
+
+    fn runProcess(argv: []const []const u8) i64 {
+        var line: [max_cmdline_utf16]u16 = undefined;
+        const cmdline = commandLine(argv, &line) orelse return process_spawn_failed;
+
+        // The child keeps this process's standard streams: mark the current
+        // std handles inheritable and pass them explicitly.
+        const std_in = GetStdHandle(STD_INPUT_HANDLE);
+        const std_out = GetStdHandle(STD_OUTPUT_HANDLE);
+        const std_err = GetStdHandle(STD_ERROR_HANDLE);
+        _ = SetHandleInformation(std_in, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+        _ = SetHandleInformation(std_out, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+        _ = SetHandleInformation(std_err, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+
+        var si = STARTUPINFOW{ .cb = @sizeOf(STARTUPINFOW) };
+        si.flags = STARTF_USESTDHANDLES;
+        si.std_input = std_in;
+        si.std_output = std_out;
+        si.std_error = std_err;
+        var pi: PROCESS_INFORMATION = undefined;
+
+        const ok = CreateProcessW(null, cmdline, null, null, 1, 0, null, null, &si, &pi);
+        if (ok == 0) return process_spawn_failed;
+        defer {
+            _ = CloseHandle(pi.process);
+            _ = CloseHandle(pi.thread);
+        }
+        _ = WaitForSingleObject(pi.process, INFINITE);
+        var code: u32 = 0;
+        if (GetExitCodeProcess(pi.process, &code) == 0) return process_abnormal;
+        // The exit status as the callers (and Zig's own child wait) see it:
+        // the low 8 bits, whatever the child's full exit code was.
+        return @intCast(code % 256);
+    }
 } else struct {};
 
 const linux = if (builtin.os.tag == .linux) struct {
@@ -169,7 +363,89 @@ const linux = if (builtin.os.tag == .linux) struct {
             else => err_generic,
         };
     }
+
+    /// Read this process's environment from `/proc/self/environ` into `out`
+    /// and build a null-terminated `envp` pointer array at `ptrs`. Returns
+    /// the pointer count, or 0 when the environment cannot be read (the
+    /// caller then starts the child with an empty environment).
+    fn captureEnvironment(out: *[process_max_env_bytes]u8, ptrs: *[process_max_env_pairs + 1:null]?[*:0]const u8) usize {
+        const rc = std.os.linux.openat(std.os.linux.AT.FDCWD, "/proc/self/environ", .{ .ACCMODE = .RDONLY }, 0);
+        if (std.os.linux.errno(rc) != .SUCCESS) return 0;
+        const fd: std.os.linux.fd_t = @intCast(rc);
+        defer _ = std.os.linux.close(fd);
+
+        var filled: usize = 0;
+        while (filled < out.len) {
+            const got = std.os.linux.read(fd, out[filled..].ptr, out.len - filled);
+            switch (std.os.linux.errno(got)) {
+                .SUCCESS => {
+                    if (got == 0) break;
+                    filled += got;
+                },
+                .INTR => continue,
+                else => return 0,
+            }
+        }
+        if (filled == 0) return 0;
+
+        var count: usize = 0;
+        var start: usize = 0;
+        while (start < filled) {
+            var end = start;
+            while (end < filled and out[end] != 0) : (end += 1) {}
+            if (end == start) break; // empty entry: stop
+            if (count == process_max_env_pairs) break;
+            ptrs[count] = @ptrCast(out[start..end].ptr);
+            count += 1;
+            start = end + 1;
+        }
+        ptrs[count] = null;
+        return count;
+    }
+
+    fn runProcess(argv: []const []const u8) i64 {
+        // Everything the child touches is built before the fork: the child
+        // only execve's, or exits when the exec fails.
+        var path_buf: [max_path_bytes + 1]u8 = undefined;
+        const path = pathZ(argv[0], &path_buf) orelse return process_spawn_failed;
+
+        var arg_ptrs: [process_max_args + 1:null]?[*:0]const u8 = undefined;
+        var arg_bufs: [process_max_args][process_max_arg_bytes + 1]u8 = undefined;
+        for (argv, 0..) |arg, i| {
+            @memcpy(arg_bufs[i][0..arg.len], arg);
+            arg_bufs[i][arg.len] = 0;
+            arg_ptrs[i] = @ptrCast(&arg_bufs[i]);
+        }
+        arg_ptrs[argv.len] = null;
+
+        var env_block: [process_max_env_bytes]u8 = undefined;
+        var env_ptrs: [process_max_env_pairs + 1:null]?[*:0]const u8 = undefined;
+        const env_count = captureEnvironment(&env_block, &env_ptrs);
+        const envp: [*:null]const ?[*:0]const u8 = if (env_count == 0)
+            @ptrCast(&[_:null]?[*:0]const u8{null})
+        else
+            @ptrCast(&env_ptrs);
+
+        const pid = std.os.linux.fork();
+        if (std.os.linux.errno(pid) != .SUCCESS) return process_spawn_failed;
+        if (pid == 0) {
+            // Child: replace the image; the runtime's exit path is unsafe in
+            // the forked copy, so a failed exec goes straight to the kernel.
+            const rc = std.os.linux.execve(path, @ptrCast(&arg_ptrs), envp);
+            _ = rc;
+            std.os.linux.exit(127);
+        }
+
+        var status: u32 = 0;
+        const waited = std.os.linux.wait4(@intCast(pid), &status, 0, null);
+        if (std.os.linux.errno(waited) != .SUCCESS) return process_spawn_failed;
+        if (status & 0x7f == 0) return @intCast((status >> 8) & 0xff);
+        return process_abnormal;
+    }
 } else struct {};
+
+/// Environment variable pairs the Linux child inherits at most.
+const process_max_env_pairs: usize = 256;
 
 pub fn stdoutHandle() Handle {
     return switch (builtin.os.tag) {
@@ -417,6 +693,44 @@ pub fn fileDelete(path: []const u8) i64 {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Process execution: run a program and wait for it. The child inherits the
+// caller's standard streams, so a driver can forward its own stdio to the
+// program it runs.
+// ---------------------------------------------------------------------------
+
+/// Returned by `runProcess` when the OS refused to start the program.
+pub const process_spawn_failed: i64 = -1;
+
+/// Returned by `runProcess` when the program terminated abnormally: a signal
+/// on Linux, an exit code outside the status range on Windows.
+pub const process_abnormal: i64 = -2;
+
+/// The program argument count and per-argument byte caps `runProcess` accepts;
+/// larger requests report `process_spawn_failed` rather than truncating.
+pub const process_max_args: usize = 32;
+pub const process_max_arg_bytes: usize = 512;
+
+/// Run the program at `argv[0]` with the remaining entries as its arguments
+/// and wait for it to finish. Returns the exit status (0..255),
+/// `process_spawn_failed`, or `process_abnormal`.
+pub fn runProcess(argv: []const []const u8) i64 {
+    if (argv.len == 0 or argv.len > process_max_args) return process_spawn_failed;
+    for (argv) |arg| {
+        if (arg.len > process_max_arg_bytes) return process_spawn_failed;
+    }
+    switch (builtin.os.tag) {
+        .windows => return windows.runProcess(argv),
+        .linux => return linux.runProcess(argv),
+        else => unreachable,
+    }
+}
+
+/// Longest environment block (bytes) the Linux child inherits, read from
+/// `/proc/self/environ`; when it cannot be read the child runs with an empty
+/// environment.
+const process_max_env_bytes: usize = 16384;
+
 /// Initialize thread-local storage from the executable's program headers.
 ///
 /// Zig's Linux TLS support owns the ABI-specific layout: PT_TLS describes the
@@ -489,6 +803,28 @@ pub fn exit(code: i32) noreturn {
 }
 
 const testing = std.testing;
+
+test "runProcess returns the child's exit status" {
+    // A child that writes nothing: the test runner owns stdout.
+    const result = switch (builtin.os.tag) {
+        .windows => runProcess(&.{ "cmd", "/c", "exit", "3" }),
+        .linux => runProcess(&.{ "/bin/sh", "-c", "exit 3" }),
+        else => unreachable,
+    };
+    try testing.expectEqual(@as(i64, 3), result);
+}
+
+test "runProcess reports a failed start for a program the OS cannot find" {
+    const missing = if (builtin.os.tag == .windows) "zig-out\\wfr-no-such-program.exe" else "zig-out/wfr-no-such-program";
+    try testing.expectEqual(process_spawn_failed, runProcess(&.{missing}));
+}
+
+test "runProcess rejects oversized argument requests" {
+    var args: [process_max_args + 1][]const u8 = undefined;
+    for (&args) |*arg| arg.* = "x";
+    try testing.expectEqual(process_spawn_failed, runProcess(&args));
+    try testing.expectEqual(process_spawn_failed, runProcess(&[_][]const u8{}));
+}
 
 test "writeAll gives up on a handle the OS rejects" {
     try testing.expectEqual(@as(usize, 0), writeAll(invalidHandle(), "wolframite"));

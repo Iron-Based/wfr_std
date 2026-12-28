@@ -138,12 +138,14 @@ fn decimal_f64_bits(buf: usize, cap: usize, bits: u64) -> usize {
         return copy_out(buf, cap, sign, "inf")
     }
     if biased == 0 && mantissa_bits == 0 {
+        if cap == 0 { return 0 }
         if sign {
-            if cap == 0 { return 0 }
             put_byte(buf, 0, '-')
-            return 1
+            put_byte(buf, 1, '0')
+            return 2
         }
-        return 0
+        put_byte(buf, 0, '0')
+        return 1
     }
 
     let d = binary_to_decimal(bits)

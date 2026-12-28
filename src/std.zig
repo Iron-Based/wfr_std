@@ -139,6 +139,23 @@ export fn wfr_std_file_delete(path: *const String) i64 {
     return os.fileDelete(bytesOf(path));
 }
 
+/// Run the program at `args[0]` with the remaining entries as its arguments,
+/// inheriting the caller's standard streams, and wait for it to finish.
+///
+/// `args` points at `arg_count` consecutive 16-byte String records. Returns
+/// the exit status as the platform reports it (the low 8 bits on Windows),
+/// `-1` when the program could not be started, and `-2` when it was killed
+/// by a signal on Linux.
+export fn wfr_std_process_run(args: *const String, arg_count: usize) i64 {
+    if (arg_count == 0 or arg_count > os.process_max_args) return os.process_spawn_failed;
+    const items: [*]const String = @ptrCast(args);
+    var views: [os.process_max_args][]const u8 = undefined;
+    for (0..arg_count) |i| {
+        views[i] = bytesOf(&items[i]);
+    }
+    return os.runProcess(views[0..arg_count]);
+}
+
 /// Flush is a no-op: this runtime never buffers across entry points.
 export fn wfr_std_flush() void {}
 

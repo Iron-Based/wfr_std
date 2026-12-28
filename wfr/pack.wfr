@@ -12,7 +12,7 @@
 //   raw <linux|windows>    synthesize the raw syscall stub member (linux)
 //   output <path>          the archive to write
 //
-// On Linux the archive gains a third member: nine tiny `mov eax, NR;
+// On Linux the archive gains a third member: twelve tiny `mov eax, NR;
 // [mov r10, rcx;] syscall; ret` stubs that give the sys member its raw
 // syscall surface. Windows needs none; its sys member calls kernel32 through
 // Ferro's import machinery.
@@ -227,15 +227,15 @@ fn decimal(value: usize) -> String {
 // One stub per raw syscall the Linux sys member declares: `mov eax, NR`,
 // optionally `mov r10, rcx` (the syscall ABI's fourth register differs from
 // the C ABI's), `syscall`, `ret`.
-fn stub_count() -> usize { return 9 }
+fn stub_count() -> usize { return 12 }
 
 fn stub_number(index: usize) -> u32 {
-    let numbers: [9]u32 = [1, 0, 3, 9, 11, 257, 269, 263, 231]
+    let numbers: [12]u32 = [1, 0, 3, 9, 11, 257, 269, 263, 231, 57, 59, 61]
     return numbers[index]
 }
 
 fn stub_moves_r10(index: usize) -> u8 {
-    let flags: [9]u8 = [0, 0, 0, 1, 0, 1, 1, 0, 0]
+    let flags: [12]u8 = [0, 0, 0, 1, 0, 1, 1, 0, 0, 0, 0, 1]
     return flags[index]
 }
 
@@ -248,7 +248,10 @@ fn stub_name(index: usize) -> String {
     if index == 5 { return "wfr_raw_openat" }
     if index == 6 { return "wfr_raw_faccessat" }
     if index == 7 { return "wfr_raw_unlinkat" }
-    return "wfr_raw_exit_group"
+    if index == 8 { return "wfr_raw_exit_group" }
+    if index == 9 { return "wfr_raw_fork" }
+    if index == 10 { return "wfr_raw_execve" }
+    return "wfr_raw_wait4"
 }
 
 fn stub_size(index: usize) -> usize {

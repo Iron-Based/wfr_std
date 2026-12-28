@@ -206,6 +206,270 @@ fn wfr_std_sys_file_delete(path: &u8, path_len: usize) -> i64 {
     return err_code(GetLastError())
 }
 
+// ---------------------------------------------------------------------------
+// Process execution
+// ---------------------------------------------------------------------------
+
+extern fn CreateProcessW(name: usize, cmdline: usize, proc_attrs: usize, thread_attrs: usize, inherit_handles: i32, flags: u32, env: usize, cwd: usize, si: usize, pi: usize) -> i32
+extern fn WaitForSingleObject(handle: usize, ms: u32) -> u32
+extern fn GetExitCodeProcess(handle: usize, code: &mut u32) -> i32
+extern fn SetHandleInformation(handle: usize, mask: u32, flags: u32) -> i32
+
+fn startf_usestdhandles() -> u32 { return 256 }
+fn handle_flag_inherit() -> u32 { return 1 }
+fn wait_infinite() -> u32 { return 4294967295 }
+
+// sizeof(STARTUPINFOW) on x64 and the offsets this call writes (there are
+// four padding bytes after cbReserved2, so the handles start at 80).
+fn startup_info_size() -> usize { return 104 }
+fn si_flags_offset() -> usize { return 60 }
+fn si_std_input_offset() -> usize { return 80 }
+fn si_std_output_offset() -> usize { return 88 }
+fn si_std_error_offset() -> usize { return 96 }
+fn process_info_size() -> usize { return 24 }
+
+// The wide command line cap (code units, including the NUL).
+fn cmdline_units() -> usize { return 32768 }
+
+// Run the program at `argv[0]` with the remaining entries as its arguments.
+// The child inherits this process's standard streams (they are marked
+// inheritable and passed explicitly), and the caller waits for the exit
+// status: the low 8 bits of the child's exit code, or -1 when the OS
+// refused to start the program.
+fn wfr_std_sys_process_run(argv: usize, arg_count: usize) -> i64 {
+    if arg_count == 0 { return -1 }
+    let cmdline = alloc_raw(cmdline_units() * 2)
+    if cmdline == 0 { return -1 }
+    let filled = build_command_line(cmdline, argv, arg_count)
+    if filled == 0 {
+        free_raw(cmdline)
+        return -1
+    }
+
+    let si = alloc_raw(startup_info_size())
+    let pi = alloc_raw(process_info_size())
+    if si == 0 || pi == 0 {
+        free_raw(cmdline)
+        if si != 0 { free_raw(si) }
+        if pi != 0 { free_raw(pi) }
+        return -1
+    }
+    zero_bytes(si, startup_info_size())
+    zero_bytes(pi, process_info_size())
+
+    let std_in = GetStdHandle(std_input_handle())
+    let std_out = GetStdHandle(std_output_handle())
+    let std_err = GetStdHandle(std_error_handle())
+    let _ = SetHandleInformation(std_in, handle_flag_inherit(), handle_flag_inherit())
+    let _ = SetHandleInformation(std_out, handle_flag_inherit(), handle_flag_inherit())
+    let _ = SetHandleInformation(std_err, handle_flag_inherit(), handle_flag_inherit())
+
+    write_u32_at(si, 0, startup_info_size() as u32)
+    write_u32_at(si, si_flags_offset(), startf_usestdhandles())
+    write_usize_at(si, si_std_input_offset(), std_in)
+    write_usize_at(si, si_std_output_offset(), std_out)
+    write_usize_at(si, si_std_error_offset(), std_err)
+
+    let ok = CreateProcessW(0, cmdline, 0, 0, 1, 0, 0, 0, si, pi)
+    free_raw(cmdline)
+    if ok == 0 {
+        free_raw(si)
+        free_raw(pi)
+        return -1
+    }
+    let process = read_usize_at(pi, 0)
+    let thread = read_usize_at(pi, 8)
+    let _ = WaitForSingleObject(process, wait_infinite())
+    mut code: u32 = 0
+    let _ = GetExitCodeProcess(process, &mut code)
+    let _ = CloseHandle(process)
+    let _ = CloseHandle(thread)
+    free_raw(si)
+    free_raw(pi)
+    // The exit status as the callers (and the seed runtime) see it: the low
+    // 8 bits, whatever the child's full exit code was.
+    return (code % 256) as i64
+}
+
+// Build the quoted, NUL-terminated UTF-16 command line for the String-record
+// array at `argv`, returning the base or 0 when an entry is not valid UTF-8
+// or the line does not fit. Quoting is the standard rule: arguments
+// containing whitespace or quotes are wrapped in quotes, backslashes
+// preceding a quote emit 2n+1 backslashes, and trailing backslashes emit 2n.
+// The writers below thread the unit cursor by return; 0 is the overflow
+// sentinel (a real cursor is always a small positive offset).
+fn build_command_line(base: usize, argv: usize, arg_count: usize) -> usize {
+    mut n: usize = 0
+    mut i: usize = 0
+    while i < arg_count {
+        if i != 0 {
+            n = put_u16_unit(base, n, 32)
+            if n == 0 { return 0 }
+        }
+        let record = argv + i * 16
+        let data = unsafe { (record as &u64).* } as usize
+        let len = unsafe { ((record + 8) as &u64).* } as usize
+        mut needs_quotes = len == 0
+        mut scan: usize = 0
+        while scan < len {
+            let byte = byte_at(data, scan)
+            if byte == 32 || byte == 9 || byte == 34 { needs_quotes = true }
+            scan += 1 as usize
+        }
+        if !needs_quotes {
+            n = append_utf16_arg(base, n, data, len, false)
+            if n == 0 { return 0 }
+            i += 1 as usize
+            continue
+        }
+        n = put_u16_unit(base, n, 34)
+        if n == 0 { return 0 }
+        n = append_utf16_arg(base, n, data, len, true)
+        if n == 0 { return 0 }
+        n = put_u16_unit(base, n, 34)
+        if n == 0 { return 0 }
+        i += 1 as usize
+    }
+    write_u16(base, n, 0)
+    return base
+}
+
+// Encode one argument as UTF-16 after the cursor. With `quoted`, backslash
+// runs are held back so a following quote emits 2n+1 of them and the
+// argument end emits 2n. Returns the next cursor, or 0 when the line does
+// not fit or the bytes are not valid UTF-8.
+fn append_utf16_arg(base: usize, cursor: usize, data: usize, len: usize, quoted: bool) -> usize {
+    mut n = cursor
+    mut backslashes: usize = 0
+    mut i: usize = 0
+    while i < len {
+        let b0 = byte_at(data, i)
+        mut cp: u32 = 0
+        mut advance: usize = 0
+        if b0 < 128 {
+            cp = b0 as u32
+            advance = 1
+        } else if b0 >= 192 && b0 < 224 {
+            cp = (b0 - 192) as u32
+            advance = 2
+        } else if b0 >= 224 && b0 < 240 {
+            cp = (b0 - 224) as u32
+            advance = 3
+        } else if b0 >= 240 && b0 < 248 {
+            cp = (b0 - 240) as u32
+            advance = 4
+        } else {
+            return 0
+        }
+        if i + advance > len { return 0 }
+        mut k: usize = 1
+        while k < advance {
+            let c = byte_at(data, i + k)
+            if c < 128 || c >= 192 { return 0 }
+            cp = cp * 64 + (c - 128) as u32
+            k += 1 as usize
+        }
+        i += advance
+        if cp > 1114111 { return 0 }
+        if cp >= 55296 && cp <= 57343 { return 0 }
+
+        if quoted && cp == 92 {
+            backslashes += 1
+            continue
+        }
+        if quoted && cp == 34 {
+            n = put_backslashes(base, n, backslashes * 2 + 1)
+            if n == 0 { return 0 }
+            backslashes = 0
+        } else if backslashes > 0 {
+            n = put_backslashes(base, n, backslashes)
+            if n == 0 { return 0 }
+            backslashes = 0
+        }
+        n = put_codepoint(base, n, cp)
+        if n == 0 { return 0 }
+    }
+    if quoted && backslashes > 0 {
+        n = put_backslashes(base, n, backslashes * 2)
+        if n == 0 { return 0 }
+    }
+    return n
+}
+
+fn put_backslashes(base: usize, cursor: usize, count: usize) -> usize {
+    mut n = cursor
+    mut j: usize = 0
+    while j < count {
+        n = put_u16_unit(base, n, 92)
+        if n == 0 { return 0 }
+        j += 1 as usize
+    }
+    return n
+}
+
+// Write one codepoint (1-2 units) after the cursor; returns the next cursor,
+// or 0 when the line would exceed the cap (one unit reserved for the NUL).
+fn put_codepoint(base: usize, cursor: usize, cp: u32) -> usize {
+    if cp >= 65536 {
+        if cursor + 2 >= cmdline_units() - 1 { return 0 }
+        let v = cp - 65536
+        write_u16(base, cursor, 55296 + v / 1024)
+        write_u16(base, cursor + 1, 56320 + v % 1024)
+        return cursor + 2
+    }
+    return put_u16_unit(base, cursor, cp)
+}
+
+fn put_u16_unit(base: usize, cursor: usize, value: u32) -> usize {
+    if cursor >= cmdline_units() - 1 { return 0 }
+    write_u16(base, cursor, value)
+    return cursor + 1
+}
+
+// Byte-addressed little-endian writers for the C-layout records (the shared
+// write_u16 helper indexes by 2-byte unit, so these write single bytes).
+fn write_u8_at(base: usize, at: usize, value: usize) {
+    unsafe { ((base + at) as &mut u8).* = (value % 256) as u8 }
+}
+
+fn write_u32_at(base: usize, at: usize, value: u32) {
+    mut rest = value
+    mut i: usize = 0
+    while i < 4 {
+        write_u8_at(base, at + i, (rest % 256) as usize)
+        rest = rest / 256
+        i += 1 as usize
+    }
+}
+
+fn write_usize_at(base: usize, at: usize, value: usize) {
+    mut rest = value
+    mut i: usize = 0
+    while i < 8 {
+        write_u8_at(base, at + i, rest % 256)
+        rest = rest / 256
+        i += 1 as usize
+    }
+}
+
+fn read_usize_at(base: usize, at: usize) -> usize {
+    mut value: usize = 0
+    mut i: usize = 8
+    while i > 0 {
+        i -= 1 as usize
+        value = value * 256 + (unsafe { ((base + at + i) as &u8).* } as usize)
+    }
+    return value
+}
+
+fn zero_bytes(base: usize, len: usize) {
+    mut i: usize = 0
+    while i < len {
+        unsafe { ((base + i) as &mut u8).* = 0 }
+        i += 1 as usize
+    }
+}
+
 // Allocate from the process heap. The heap returns 16-aligned storage.
 fn wfr_std_sys_alloc(size: usize) -> usize {
     if size == 0 { return 0 }
@@ -230,6 +494,11 @@ fn wfr_std_sys_exit(code: usize) {
 // register-and-stack argument marshaling).
 fn wfr_std_sys_test7(a: usize, b: usize, c: usize, d: usize, e: usize, f: usize, g: usize) -> usize {
     return a + b + c + d + e + f + g
+}
+
+// Ten-argument shape probe: CreateProcessW's shape (4 registers, 6 stack).
+fn wfr_std_sys_test10(a: usize, b: usize, c: usize, d: usize, e: usize, f: usize, g: usize, h: usize, i: usize, j: usize) -> usize {
+    return a + b + c + d + e + f + g + h + i + j
 }
 
 // ---------------------------------------------------------------------------

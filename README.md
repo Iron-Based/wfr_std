@@ -93,8 +93,10 @@ overflow or allocation failure terminates through the runtime panic path.
 `os.zig` is the only platform-aware file.
 
 - **Windows**: direct `extern "kernel32"` imports — `GetStdHandle`, `WriteFile`,
-  `ReadFile`, `ExitProcess`, `GetProcessHeap`, `HeapAlloc`, `HeapFree`.
-- **Linux**: `std.os.linux` raw syscalls — `write`, `read`, `exit`, `mmap`, `munmap`.
+  `ReadFile`, `ExitProcess`, `GetProcessHeap`, `HeapAlloc`, `HeapFree`,
+  `CreateProcessW`, `WaitForSingleObject`, `GetExitCodeProcess`.
+- **Linux**: `std.os.linux` raw syscalls — `write`, `read`, `exit`, `mmap`, `munmap`,
+  `fork`, `execve`, `wait4`.
 
 `writeAll` loops over short writes, which is normal on a pipe, and retries `EINTR`
 rather than reporting a truncated write. Transfers are capped at 1 MiB per OS call so

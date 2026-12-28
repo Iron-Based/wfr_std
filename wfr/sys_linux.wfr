@@ -44,6 +44,9 @@ extern fn wfr_raw_openat(dirfd: i64, path: &u8, flags: u32, mode: u32) -> i64
 extern fn wfr_raw_faccessat(dirfd: i64, path: &u8, mode: i32, flags: u32) -> i64
 extern fn wfr_raw_unlinkat(dirfd: i64, path: &u8, flags: u32) -> i64
 extern fn wfr_raw_exit_group(code: i32) -> i64
+extern fn wfr_raw_fork() -> i64
+extern fn wfr_raw_execve(path: usize, argv: usize, envp: usize) -> i64
+extern fn wfr_raw_wait4(pid: i64, status: &mut u32, options: i32, rusage: usize) -> i64
 
 // Map a kernel errno (positive) to one of the shared filesystem codes.
 fn err_code(errno: i64) -> i64 {
@@ -217,6 +220,172 @@ fn wfr_std_sys_free(address: usize) {
 // to clean up. The status arrives as a full word; the OS takes the low 32.
 fn wfr_std_sys_exit(code: usize) {
     let _ = wfr_raw_exit_group(code as i32)
+}
+
+// ---------------------------------------------------------------------------
+// Process execution
+// ---------------------------------------------------------------------------
+
+// Argument-count and per-argument byte caps (the Windows member uses the
+// same numbers, so the two targets accept the same requests).
+fn process_max_args() -> usize { return 32 }
+fn process_max_arg_bytes() -> usize { return 512 }
+
+// Longest environment block the child inherits, read from
+// /proc/self/environ; when it cannot be read the child runs with an empty
+// environment.
+fn env_block_bytes() -> usize { return 16384 }
+fn env_max_pairs() -> usize { return 256 }
+
+// The exit status a forked child takes when execve refuses the image: the
+// parent cannot tell this apart from a genuine 127 exit.
+fn exec_failed_status() -> i32 { return 127 }
+
+// Run the program at `argv[0]` with the remaining entries as its arguments
+// and wait for it. The child inherits the caller's standard descriptors.
+// Returns the 8-bit exit status on a normal exit, -1 when the program could
+// not be started, and -2 when it was killed by a signal.
+fn wfr_std_sys_process_run(argv: usize, arg_count: usize) -> i64 {
+    if arg_count == 0 || arg_count > process_max_args() { return -1 }
+
+    // Every pointer the child touches is built before the fork: the forked
+    // copy only execve's, or exits when the exec fails.
+    let record0 = argv
+    let path_data = unsafe { (record0 as &u64).* } as usize
+    let path_len = unsafe { ((record0 + 8) as &u64).* } as usize
+    if path_len > 4096 { return -1 }
+    mut path_buf: [4097]u8 = zero_path()
+    let path = path_z(unsafe { path_data as &u8 }, path_len, &mut path_buf[0])
+    if path == 0 { return -1 }
+
+    let arg_pointers = wfr_std_sys_alloc((arg_count + 1) * 8)
+    if arg_pointers == 0 { return -1 }
+    let arg_strings = wfr_std_sys_alloc(arg_count * (process_max_arg_bytes() + 1))
+    if arg_strings == 0 {
+        wfr_std_sys_free(arg_pointers)
+        return -1
+    }
+    mut i: usize = 0
+    while i < arg_count {
+        let record = argv + i * 16
+        let data = unsafe { (record as &u64).* } as usize
+        let len = unsafe { ((record + 8) as &u64).* } as usize
+        if len > process_max_arg_bytes() {
+            wfr_std_sys_free(arg_pointers)
+            wfr_std_sys_free(arg_strings)
+            return -1
+        }
+        let dst = arg_strings + i * (process_max_arg_bytes() + 1)
+        copy_bytes(dst, data, len)
+        unsafe { ((dst + len) as &mut u8).* = 0 }
+        unsafe { ((arg_pointers + i * 8) as &mut u64).* = dst as u64 }
+        i += 1 as usize
+    }
+    unsafe { ((arg_pointers + arg_count * 8) as &mut u64).* = 0 }
+
+    let env_pointers = build_environment()
+    // A missing /proc leaves the child an empty environment, matching the
+    // other target's fallback.
+    mut null_env: u64 = 0
+    let envp = if env_pointers == 0 { unsafe { (&null_env) as usize } } else { env_pointers }
+
+    // An unexecutable path fails here instead of as a child exit(127).
+    let dir = at_fdcwd()
+    let x_ok: i32 = 1
+    let check = wfr_raw_faccessat(dir, unsafe { path as &u8 }, x_ok, 0)
+    if check != 0 {
+        wfr_std_sys_free(arg_pointers)
+        wfr_std_sys_free(arg_strings)
+        if env_pointers != 0 { wfr_std_sys_free(env_pointers) }
+        return -1
+    }
+
+    let pid = wfr_raw_fork()
+    if pid < 0 {
+        wfr_std_sys_free(arg_pointers)
+        wfr_std_sys_free(arg_strings)
+        if env_pointers != 0 { wfr_std_sys_free(env_pointers) }
+        return -1
+    }
+    if pid == 0 {
+        // Child: replace the image, or exit before any runtime state runs.
+        let _ = wfr_raw_execve(unsafe { path as usize }, arg_pointers, envp)
+        let _ = wfr_raw_exit_group(exec_failed_status())
+        unreachable
+    }
+
+    wfr_std_sys_free(arg_pointers)
+    wfr_std_sys_free(arg_strings)
+    if env_pointers != 0 { wfr_std_sys_free(env_pointers) }
+
+    mut status: u32 = 0
+    let waited = wfr_raw_wait4(pid, &mut status, 0, 0)
+    if waited < 0 { return -1 }
+    if status % 128 == 0 {
+        return ((status / 256) % 256) as i64
+    }
+    return -2
+}
+
+// Read /proc/self/environ and build a null-terminated envp pointer array.
+// Returns the buffer address (caller frees), or 0 on any failure — the child
+// then runs with an empty environment, which the caller passes as a single
+// null pointer.
+fn build_environment() -> usize {
+    let block = wfr_std_sys_alloc(env_block_bytes())
+    if block == 0 { return 0 }
+    let pointers = wfr_std_sys_alloc((env_max_pairs() + 2) * 8)
+    if pointers == 0 {
+        wfr_std_sys_free(block)
+        return 0
+    }
+    let dir = at_fdcwd()
+    let fd = wfr_raw_openat(dir, proc_self_environ(), 0, 0)
+    if fd < 0 {
+        wfr_std_sys_free(block)
+        wfr_std_sys_free(pointers)
+        return 0
+    }
+    let got = read_raw(fd, block, env_block_bytes())
+    let _ = wfr_raw_close(fd)
+    if got == read_error_value() || got == 0 {
+        wfr_std_sys_free(block)
+        wfr_std_sys_free(pointers)
+        return 0
+    }
+    mut count: usize = 0
+    mut start: usize = 0
+    while start < got {
+        mut end = start
+        while end < got && byte_at(block, end) != 0 {
+            end += 1 as usize
+        }
+        if end == start { break }
+        if count == env_max_pairs() { break }
+        unsafe { ((pointers + count * 8) as &mut u64).* = (block + start) as u64 }
+        count += 1 as usize
+        start = end + 1 as usize
+    }
+    unsafe { ((pointers + count * 8) as &mut u64).* = 0 }
+    wfr_std_sys_free(block)
+    return pointers
+}
+
+fn proc_self_environ() -> &u8 {
+    let text = "/proc/self/environ"
+    return unsafe { (&text[0]) as &u8 }
+}
+
+fn copy_bytes(dst: usize, src: usize, len: usize) {
+    mut i: usize = 0
+    while i < len {
+        unsafe { ((dst + i) as &mut u8).* = ((src + i) as &u8).* }
+        i += 1 as usize
+    }
+}
+
+fn byte_at(address: usize, at: usize) -> u8 {
+    return unsafe { ((address + at) as &u8).* }
 }
 
 fn zero_path() -> [4097]u8 {

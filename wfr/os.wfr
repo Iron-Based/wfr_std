@@ -32,6 +32,7 @@ extern fn wfr_std_sys_file_read(path: &u8, path_len: usize, dst: &mut u8, dst_ca
 extern fn wfr_std_sys_file_write(path: &u8, path_len: usize, data: &u8, data_len: usize) -> i64
 extern fn wfr_std_sys_file_exists(path: &u8, path_len: usize) -> i32
 extern fn wfr_std_sys_file_delete(path: &u8, path_len: usize) -> i64
+extern fn wfr_std_sys_process_run(argv: usize, arg_count: usize) -> i64
 extern fn wfr_std_sys_alloc(size: usize) -> usize
 extern fn wfr_std_sys_free(address: usize)
 
@@ -291,6 +292,13 @@ fn file_exists_impl(path: usize, path_len: usize) -> bool {
 fn file_delete_impl(path: usize, path_len: usize) -> i64 {
     if path_len > max_path_bytes() { return err_generic() }
     return wfr_std_sys_file_delete(unsafe { path as &u8 }, path_len)
+}
+
+// Run the program whose String-record argument array lives at `argv` (entry
+// 0 is the program path) and wait for it. The exit-status mapping lives in
+// the per-target seam.
+fn process_run_impl(argv: usize, arg_count: usize) -> i64 {
+    return wfr_std_sys_process_run(argv, arg_count)
 }
 
 // ---------------------------------------------------------------------------

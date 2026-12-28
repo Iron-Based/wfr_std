@@ -1,0 +1,8 @@
+// The behavior suite's process helper: a program whose only behavior is its
+// exit status, so `wfr_std_process_run` cases have a child to wait for
+// (behavior.wfr's suite_process). Built beside the suite by the runtime
+// verification script.
+
+fn main() -> i32 {
+    return 3
+}
