@@ -169,6 +169,16 @@ fn wfr_std_sys_file_read(path: &u8, path_len: usize, dst: &mut u8, dst_cap: usiz
 // Create or truncate the file at `path` and write every byte of `data`.
 // A zero-length write still creates (or truncates) the file.
 fn wfr_std_sys_file_write(path: &u8, path_len: usize, data: &u8, data_len: usize) -> i64 {
+    return file_write_impl(path, path_len, data, data_len)
+}
+
+// The executable spelling: Windows has no execute bit, so this is the
+// ordinary write (the mode distinction only matters on Linux).
+fn wfr_std_sys_file_write_executable(path: &u8, path_len: usize, data: &u8, data_len: usize) -> i64 {
+    return file_write_impl(path, path_len, data, data_len)
+}
+
+fn file_write_impl(path: &u8, path_len: usize, data: &u8, data_len: usize) -> i64 {
     if path_len > 4096 { return -1 }
     let name = wide_buffer(unsafe { (path) as usize }, path_len)
     if name == 0 { return -1 }

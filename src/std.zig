@@ -127,6 +127,12 @@ export fn wfr_std_file_write(path: *const String, data: *const String) i64 {
     return os.fileWrite(bytesOf(path), bytesOf(data));
 }
 
+/// The executable spelling: the same write, but a freshly created file gets
+/// mode 0755 so linked programs start on Linux (ignored on Windows).
+export fn wfr_std_file_write_executable(path: *const String, data: *const String) i64 {
+    return os.fileWriteExecutable(bytesOf(path), bytesOf(data));
+}
+
 /// Return `1` when `path` exists, `0` otherwise (including on error).
 export fn wfr_std_file_exists(path: *const String) i32 {
     return if (os.fileExists(bytesOf(path))) 1 else 0;

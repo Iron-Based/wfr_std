@@ -157,6 +157,16 @@ fn wfr_std_file_write(path: &String, data: &String) -> i64 {
     return os.file_write_impl(path_data, path_len, data_addr, data_len)
 }
 
+// The executable spelling: the same write, but a freshly created file gets
+// the executable mode (0755) so linked programs start on Linux.
+fn wfr_std_file_write_executable(path: &String, data: &String) -> i64 {
+    let path_data = abi.header_data(path)
+    let path_len = abi.header_len(path)
+    let data_addr = abi.header_data(data)
+    let data_len = abi.header_len(data)
+    return os.file_write_executable_impl(path_data, path_len, data_addr, data_len)
+}
+
 // Return `1` when `path` exists, `0` otherwise (including on error).
 fn wfr_std_file_exists(path: &String) -> i32 {
     let path_data = abi.header_data(path)

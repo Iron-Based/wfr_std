@@ -635,6 +635,17 @@ pub fn fileRead(path: []const u8, dst: []u8) i64 {
 /// Returns `src.len`, or a negative error code. A zero-length `src` still
 /// creates (or truncates) the file.
 pub fn fileWrite(path: []const u8, src: []const u8) i64 {
+    return fileWriteMode(path, src, 0o644);
+}
+
+/// The executable spelling: the same write, but a freshly created file gets
+/// mode 0755 so linked programs start on Linux. Windows has no execute bit,
+/// so the mode is ignored there.
+pub fn fileWriteExecutable(path: []const u8, src: []const u8) i64 {
+    return fileWriteMode(path, src, 0o755);
+}
+
+fn fileWriteMode(path: []const u8, src: []const u8, mode: std.os.linux.mode_t) i64 {
     switch (builtin.os.tag) {
         .linux => {
             var zbuf: [max_path_bytes + 1]u8 = undefined;
@@ -643,7 +654,7 @@ pub fn fileWrite(path: []const u8, src: []const u8) i64 {
                 std.os.linux.AT.FDCWD,
                 p,
                 .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true },
-                0o644,
+                mode,
             );
             if (std.os.linux.errno(rc) != .SUCCESS) return linux.errCode(std.os.linux.errno(rc));
             const fd: std.os.linux.fd_t = @intCast(rc);

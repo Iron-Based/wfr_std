@@ -30,6 +30,7 @@ extern fn wfr_std_sys_write_all(fd: i64, buf: &u8, len: usize) -> usize
 extern fn wfr_std_sys_read_some(fd: i64, buf: &mut u8, len: usize) -> usize
 extern fn wfr_std_sys_file_read(path: &u8, path_len: usize, dst: &mut u8, dst_cap: usize) -> i64
 extern fn wfr_std_sys_file_write(path: &u8, path_len: usize, data: &u8, data_len: usize) -> i64
+extern fn wfr_std_sys_file_write_executable(path: &u8, path_len: usize, data: &u8, data_len: usize) -> i64
 extern fn wfr_std_sys_file_exists(path: &u8, path_len: usize) -> i32
 extern fn wfr_std_sys_file_delete(path: &u8, path_len: usize) -> i64
 extern fn wfr_std_sys_process_run(argv: usize, arg_count: usize) -> i64
@@ -282,6 +283,13 @@ fn file_read_impl(path: usize, path_len: usize, dst: usize, dst_cap: usize) -> i
 fn file_write_impl(path: usize, path_len: usize, data: usize, data_len: usize) -> i64 {
     if path_len > max_path_bytes() { return err_generic() }
     return wfr_std_sys_file_write(unsafe { path as &u8 }, path_len, unsafe { data as &u8 }, data_len)
+}
+
+// The linker's executables: created with the executable mode so they start
+// (Linux); identical to the ordinary write on Windows.
+fn file_write_executable_impl(path: usize, path_len: usize, data: usize, data_len: usize) -> i64 {
+    if path_len > max_path_bytes() { return err_generic() }
+    return wfr_std_sys_file_write_executable(unsafe { path as &u8 }, path_len, unsafe { data as &u8 }, data_len)
 }
 
 fn file_exists_impl(path: usize, path_len: usize) -> bool {

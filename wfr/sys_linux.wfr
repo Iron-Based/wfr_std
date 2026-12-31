@@ -20,6 +20,9 @@ fn open_write_flags() -> u32 { return 577 }
 // New files are created with mode 0644 (docs/runtime.md).
 fn open_mode() -> u32 { return 420 }
 
+// Executables the linker writes are created with mode 0755 so they start.
+fn executable_mode() -> u32 { return 493 }
+
 fn prot_read_write() -> u32 { return 3 }
 
 // MAP_PRIVATE | MAP_ANONYMOUS.
@@ -146,12 +149,21 @@ fn wfr_std_sys_file_read(path: &u8, path_len: usize, dst: &mut u8, dst_cap: usiz
 // Create or truncate the file at `path` and write every byte of `data`.
 // A zero-length write still creates (or truncates) the file.
 fn wfr_std_sys_file_write(path: &u8, path_len: usize, data: &u8, data_len: usize) -> i64 {
+    return file_write_with_mode(path, path_len, data, data_len, open_mode())
+}
+
+// The same write, creating the file with the executable mode (0755): the
+// linker's executables must start on Linux. Windows ignores the distinction.
+fn wfr_std_sys_file_write_executable(path: &u8, path_len: usize, data: &u8, data_len: usize) -> i64 {
+    return file_write_with_mode(path, path_len, data, data_len, executable_mode())
+}
+
+fn file_write_with_mode(path: &u8, path_len: usize, data: &u8, data_len: usize, mode: u32) -> i64 {
     mut zbuf: [4097]u8 = zero_path()
     let z = path_z(unsafe { (path) as usize }, path_len, &mut zbuf[0])
     if z == 0 { return -1 }
     let dir = at_fdcwd()
     let flags = open_write_flags()
-    let mode = open_mode()
     let rc = wfr_raw_openat(dir, unsafe { z as &u8 }, flags, mode)
     if rc < 0 { return err_code(0 - rc) }
     let fd = rc
@@ -195,7 +207,11 @@ fn wfr_std_sys_file_delete(path: &u8, path_len: usize) -> i64 {
 
 // Allocate directly from the OS: a private anonymous mapping with a two-word
 // header recording the length for munmap. The returned address is 16-aligned.
-fn wfr_std_sys_alloc(size: usize) -> usize {
+// The body lives in a plain internal function: intra-module calls carry the
+// hidden environment slot (docs/wfr_abi.md §15), while the contract export is
+// compiled with the native C ABI, so the export must only be reached through
+// other modules' extern calls.
+fn sys_alloc_impl(size: usize) -> usize {
     if size == 0 { return 0 }
     if size > ((0 - 1) as usize) - alloc_header_size() { return 0 }
     let mapping_len = size + alloc_header_size()
@@ -207,13 +223,21 @@ fn wfr_std_sys_alloc(size: usize) -> usize {
     return base + alloc_header_size()
 }
 
+fn wfr_std_sys_alloc(size: usize) -> usize {
+    return sys_alloc_impl(size)
+}
+
 // Recover the mapping length from the header and unmap.
-fn wfr_std_sys_free(address: usize) {
+fn sys_free_impl(address: usize) {
     if address < alloc_header_size() { return }
     let base = address - alloc_header_size()
     let mapping_len = unsafe { (base as &u64).* } as usize
     if mapping_len == 0 { return }
     let _ = wfr_raw_munmap(base, mapping_len)
+}
+
+fn wfr_std_sys_free(address: usize) {
+    sys_free_impl(address)
 }
 
 // Terminate the process immediately; a runtime that is exiting does not get
@@ -245,6 +269,10 @@ fn exec_failed_status() -> i32 { return 127 }
 // and wait for it. The child inherits the caller's standard descriptors.
 // Returns the 8-bit exit status on a normal exit, -1 when the program could
 // not be started, and -2 when it was killed by a signal.
+//
+// Allocation goes through the plain internal implementations: an intra-module
+// call carries the hidden environment slot, so the contract exports (native C
+// ABI) must only be reached from other modules (docs/wfr_abi.md §15).
 fn wfr_std_sys_process_run(argv: usize, arg_count: usize) -> i64 {
     if arg_count == 0 || arg_count > process_max_args() { return -1 }
 
@@ -255,14 +283,14 @@ fn wfr_std_sys_process_run(argv: usize, arg_count: usize) -> i64 {
     let path_len = unsafe { ((record0 + 8) as &u64).* } as usize
     if path_len > 4096 { return -1 }
     mut path_buf: [4097]u8 = zero_path()
-    let path = path_z(unsafe { path_data as &u8 }, path_len, &mut path_buf[0])
+    let path = path_z(path_data, path_len, &mut path_buf[0])
     if path == 0 { return -1 }
 
-    let arg_pointers = wfr_std_sys_alloc((arg_count + 1) * 8)
+    let arg_pointers = sys_alloc_impl((arg_count + 1) * 8)
     if arg_pointers == 0 { return -1 }
-    let arg_strings = wfr_std_sys_alloc(arg_count * (process_max_arg_bytes() + 1))
+    let arg_strings = sys_alloc_impl(arg_count * (process_max_arg_bytes() + 1))
     if arg_strings == 0 {
-        wfr_std_sys_free(arg_pointers)
+        sys_free_impl(arg_pointers)
         return -1
     }
     mut i: usize = 0
@@ -271,8 +299,8 @@ fn wfr_std_sys_process_run(argv: usize, arg_count: usize) -> i64 {
         let data = unsafe { (record as &u64).* } as usize
         let len = unsafe { ((record + 8) as &u64).* } as usize
         if len > process_max_arg_bytes() {
-            wfr_std_sys_free(arg_pointers)
-            wfr_std_sys_free(arg_strings)
+            sys_free_impl(arg_pointers)
+            sys_free_impl(arg_strings)
             return -1
         }
         let dst = arg_strings + i * (process_max_arg_bytes() + 1)
@@ -294,17 +322,17 @@ fn wfr_std_sys_process_run(argv: usize, arg_count: usize) -> i64 {
     let x_ok: i32 = 1
     let check = wfr_raw_faccessat(dir, unsafe { path as &u8 }, x_ok, 0)
     if check != 0 {
-        wfr_std_sys_free(arg_pointers)
-        wfr_std_sys_free(arg_strings)
-        if env_pointers != 0 { wfr_std_sys_free(env_pointers) }
+        sys_free_impl(arg_pointers)
+        sys_free_impl(arg_strings)
+        if env_pointers != 0 { sys_free_impl(env_pointers) }
         return -1
     }
 
     let pid = wfr_raw_fork()
     if pid < 0 {
-        wfr_std_sys_free(arg_pointers)
-        wfr_std_sys_free(arg_strings)
-        if env_pointers != 0 { wfr_std_sys_free(env_pointers) }
+        sys_free_impl(arg_pointers)
+        sys_free_impl(arg_strings)
+        if env_pointers != 0 { sys_free_impl(env_pointers) }
         return -1
     }
     if pid == 0 {
@@ -314,9 +342,9 @@ fn wfr_std_sys_process_run(argv: usize, arg_count: usize) -> i64 {
         unreachable
     }
 
-    wfr_std_sys_free(arg_pointers)
-    wfr_std_sys_free(arg_strings)
-    if env_pointers != 0 { wfr_std_sys_free(env_pointers) }
+    sys_free_impl(arg_pointers)
+    sys_free_impl(arg_strings)
+    if env_pointers != 0 { sys_free_impl(env_pointers) }
 
     mut status: u32 = 0
     let waited = wfr_raw_wait4(pid, &mut status, 0, 0)
@@ -331,26 +359,28 @@ fn wfr_std_sys_process_run(argv: usize, arg_count: usize) -> i64 {
 // Returns the buffer address (caller frees), or 0 on any failure — the child
 // then runs with an empty environment, which the caller passes as a single
 // null pointer.
+//
+// One allocation holds both the pointer array (first) and the string bytes
+// (after it): the envp strings must stay mapped until the fork, so the caller
+// frees this buffer only after the child has been replaced.
 fn build_environment() -> usize {
-    let block = wfr_std_sys_alloc(env_block_bytes())
-    if block == 0 { return 0 }
-    let pointers = wfr_std_sys_alloc((env_max_pairs() + 2) * 8)
-    if pointers == 0 {
-        wfr_std_sys_free(block)
-        return 0
-    }
+    let pointers_bytes = (env_max_pairs() + 2) * 8
+    let buf = sys_alloc_impl(pointers_bytes + env_block_bytes())
+    if buf == 0 { return 0 }
+    let block = buf + pointers_bytes
     let dir = at_fdcwd()
-    let fd = wfr_raw_openat(dir, proc_self_environ(), 0, 0)
+    let env_name = "/proc/self/environ"
+    mut env_buf: [4097]u8 = zero_path()
+    let env_z = path_z(unsafe { (&env_name[0]) as usize }, 18, &mut env_buf[0])
+    let fd = wfr_raw_openat(dir, unsafe { env_z as &u8 }, 0, 0)
     if fd < 0 {
-        wfr_std_sys_free(block)
-        wfr_std_sys_free(pointers)
+        sys_free_impl(buf)
         return 0
     }
     let got = read_raw(fd, block, env_block_bytes())
     let _ = wfr_raw_close(fd)
     if got == read_error_value() || got == 0 {
-        wfr_std_sys_free(block)
-        wfr_std_sys_free(pointers)
+        sys_free_impl(buf)
         return 0
     }
     mut count: usize = 0
@@ -362,18 +392,12 @@ fn build_environment() -> usize {
         }
         if end == start { break }
         if count == env_max_pairs() { break }
-        unsafe { ((pointers + count * 8) as &mut u64).* = (block + start) as u64 }
+        unsafe { ((buf + count * 8) as &mut u64).* = (block + start) as u64 }
         count += 1 as usize
         start = end + 1 as usize
     }
-    unsafe { ((pointers + count * 8) as &mut u64).* = 0 }
-    wfr_std_sys_free(block)
-    return pointers
-}
-
-fn proc_self_environ() -> &u8 {
-    let text = "/proc/self/environ"
-    return unsafe { (&text[0]) as &u8 }
+    unsafe { ((buf + count * 8) as &mut u64).* = 0 }
+    return buf
 }
 
 fn copy_bytes(dst: usize, src: usize, len: usize) {
